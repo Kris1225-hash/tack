@@ -36,6 +36,7 @@ import type {
   RestoreResult,
   RuntimeHandle,
   SessionStats,
+  SubagentInfo,
   SubagentRunner,
   TackConfig,
   ToolSpec,
@@ -143,8 +144,30 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
   // events from before the first turn (startup notices) are held and replayed to every
   // subscriber, not only the first one (headless subscribes several: answer, chrome, json)
   let early: AgentEvent[] | null = []
+  // what each subagent is doing, for /subagents (the screen shows one status line for all of them)
+  const subInfo = new Map<string, SubagentInfo>()
+  const openTools = new Map<string, string>()
+  const track = (id: string, line: string) => {
+    const i = subInfo.get(id)
+    if (!i) return
+    i.activity.push(line.length > 200 ? line.slice(0, 199) + '…' : line)
+    if (i.activity.length > 80) i.activity.splice(0, i.activity.length - 80)
+  }
   const emit = (ev: AgentEvent) => {
     early?.push(ev)
+    if (ev.agentId !== 'main') {
+      if (ev.type === 'tool_start') openTools.set(ev.id, ev.summary || ev.name)
+      if (ev.type === 'tool_end') {
+        const what = openTools.get(ev.id) ?? ev.name
+        openTools.delete(ev.id)
+        const i = subInfo.get(ev.agentId)
+        if (i) i.tools++
+        const why = ev.result.isError ? ': ' + String(typeof ev.result.content === 'string' ? ev.result.content : '').split('\n')[0].replace(/^Error: /, '').slice(0, 100) : ''
+        track(ev.agentId, `${ev.result.isError ? '✗' : '✓'} ${what}${why}`)
+      }
+      if (ev.type === 'notice' && ev.level !== 'info') track(ev.agentId, `! ${ev.text}`)
+      if (ev.type === 'review' && ev.decision !== 'allow') track(ev.agentId, `✗ reviewer ${ev.decision === 'deny' ? 'blocked' : "couldn't decide on"} ${ev.summary}`)
+    }
     for (const l of listeners) l(ev)
   }
 
@@ -246,7 +269,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
       if (!entry) {
         const n = ++subCount
         const id = `sub-${n}`
-        const subSpecs = kind === 'explore' ? specs.filter((s) => EXPLORE_TOOLS.has(s.name)) : specs.filter((s) => !WORK_EXCLUDED.has(s.name) && !s.name.startsWith('mcp__'))
+        const subSpecs = [...(kind === 'explore' ? specs.filter((s) => EXPLORE_TOOLS.has(s.name)) : specs.filter((s) => !WORK_EXCLUDED.has(s.name) && !s.name.startsWith('mcp__'))), messageTool]
         const subConfig: TackConfig = { ...config, permissionMode: kind === 'explore' ? 'plan' : config.permissionMode, thinkingDisplay: 'omitted', taskBudget: 0 }
         const subModel = speed === 'fast' ? config.exploreModel : kind === 'explore' ? config.exploreModel : config.subagentModel
         const file = join(sessionsDir(config, root), sessionId, `${id}.jsonl`)
@@ -285,9 +308,16 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
         })
         entry = { agent: child, file, costSeen: 0 }
         children.set(id, entry)
+        subInfo.set(id, { id, kind, task, status: 'running', startedAt: Date.now(), tools: 0, costUsd: 0, activity: [] })
         void parentId
       }
       const child = entry.agent
+      const info = subInfo.get(child.id)
+      if (info && continueId) {
+        info.status = 'running'
+        info.endedAt = undefined
+        track(child.id, `↻ continued: ${task.split('\n')[0].slice(0, 120)}`)
+      }
       const onAbort = () => child.interrupt()
       signal.addEventListener('abort', onAbort, { once: true })
       try {
@@ -303,6 +333,12 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
         const usageUsd = child.totals.costUsd - entry.costSeen
         entry.costSeen = child.totals.costUsd
         const ok = stopReason === 'end_turn' && text.trim().length > 0
+        if (info) {
+          info.status = ok ? 'done' : 'failed'
+          info.endedAt = Date.now()
+          info.costUsd += usageUsd
+          info.report = text
+        }
         return {
           id: child.id,
           text: ok ? text : `${text || '(no final report)'}\n\n[subagent stopped: ${stopReason}]`,
@@ -312,9 +348,43 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
           toolCalls: child.toolCalls - before.tools,
           transcriptPath: entry.file,
         }
+      } catch (e) {
+        if (info) {
+          info.status = 'failed'
+          info.endedAt = Date.now()
+        }
+        throw e
       } finally {
         signal.removeEventListener('abort', onAbort)
       }
+    },
+  }
+
+  /** subagents talking to each other (and to main): a note that arrives at the recipient's next step */
+  const clipOne = (s: string, n: number) => {
+    const one = s.replace(/\s+/g, ' ').trim()
+    return one.length > n ? one.slice(0, n - 1) + '…' : one
+  }
+  const messageTool: ToolSpec<{ to?: string; text?: string }> = {
+    name: 'message',
+    description: `Talk to the other agents on this task. {to, text}: a short note to a running subagent (e.g. "sub-2") or to "main"; it arrives at their next step. With neither: who is running and on what. Use it to pass on a finding another agent needs, or to avoid doing the same work twice.`,
+    input_schema: { type: 'object', properties: { to: { type: 'string' }, text: { type: 'string' } }, additionalProperties: false },
+    classify: () => ({ effect: 'read' }),
+    summarize: (i) => (i.to ? `message → ${i.to}` : 'message: who is running'),
+    async run(i, ctx) {
+      const me = ctx.agentId
+      const peers = [...subInfo.values()].filter((p) => p.status === 'running' && p.id !== me)
+      const who = () => ['main: the agent that handed out this work', ...peers.map((p) => `${p.id}: ${clipOne(p.task, 110)}`)].join('\n')
+      if (!i.to && !i.text) return { content: peers.length ? `running alongside you:\n${who()}` : 'no other subagents are running now. main gets notes at its next step.' }
+      if (!i.to || !i.text?.trim()) return { isError: true, content: 'Error: message needs both to and text.\nNext: call it with neither to see who is running.' }
+      if (i.to === me) return { isError: true, content: "Error: that's you.\nNext: pick another agent; call message with no args to see who is running." }
+      const target = i.to === 'main' ? mainAgent : children.get(i.to)?.agent
+      if (!target) return { isError: true, content: `Error: there's no agent "${i.to}".\nNext: ${peers.length ? `running now:\n${who()}` : 'only main is left.'}` }
+      if (i.to !== 'main' && !target.busy) return { isError: true, content: `Error: ${i.to} has finished; its report went to main.\nNext: tell main instead (to: "main").` }
+      target.remind(`message from ${me}${me === 'main' ? '' : ', another agent working on this task'}: ${i.text.trim()}`)
+      track(me, `→ ${i.to}: ${clipOne(i.text, 120)}`)
+      track(i.to, `← ${me}: ${clipOne(i.text, 120)}`)
+      return { content: `sent to ${i.to}; it arrives at their next step.` }
     },
   }
 
@@ -429,6 +499,17 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
     },
     interject: (text) => agent.interject(text),
     lastAnswer: () => lastText,
+    btw: (question, signal) => agent.sideQuestion(question, signal),
+    subagents: () => [...subInfo.values()].map((i) => ({ ...i, activity: [...i.activity] })),
+    tellSubagent(id, text) {
+      const e = children.get(id)
+      if (!e) return `there's no subagent ${id}${children.size ? ` (there are: ${[...children.keys()].join(', ')})` : ''}`
+      if (!e.agent.busy) return `${id} has finished; its report went to the main agent. tell the main agent instead, and it can continue ${id}.`
+      const words = `(from the user, directly to you) ${text}`
+      if (!e.agent.interject(words)) e.agent.remind(words)
+      track(id, `← you: ${clipOne(text, 120)}`)
+      return null
+    },
     addContext(text: string) {
       if (agent.busy && agent.interject(text)) return 'next_step'
       pendingContext.push(text)

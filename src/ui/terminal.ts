@@ -10,7 +10,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import readline from 'node:readline'
 import { Transform, type TransformCallback } from 'node:stream'
-import type { ApprovalDecision, ApprovalRequest, CheckpointInfo, Effort, PermissionMode, Question, RuntimeHandle, TackConfig, UIBridge } from '../types.ts'
+import type { ApprovalDecision, ApprovalRequest, CheckpointInfo, Effort, PermissionMode, Question, RuntimeHandle, SubagentInfo, TackConfig, UIBridge } from '../types.ts'
 import {
   EFFORT_LEVELS,
   MODE_HELP,
@@ -23,9 +23,9 @@ import {
   suggestCommand,
   type ParsedSlash,
 } from './commands.ts'
-import { fmtAgo, formatFileChanges, formatRestore, formatStats, homePath } from './format.ts'
+import { fmtAgo, fmtCost, formatFileChanges, formatRestore, formatStats, homePath } from './format.ts'
 import { formatApproval, formatDetails, formatQuestion, parseApprovalAnswer, parseAskAnswer, parseConfirmAnswer } from './prompts.ts'
-import { Renderer, type RenderSink } from './render.ts'
+import { Renderer, fmtSecs, type RenderSink } from './render.ts'
 import { menuKey, shellContext, slashMenu } from './menu.ts'
 import { clipboardImage, codeBlocks, copyText } from './clipboard.ts'
 import type { SlashCommand } from './commands.ts'
@@ -1026,7 +1026,130 @@ class Repl implements QuestionHost {
         return
       case 'new':
         return this.#newSession()
+      case 'btw':
+        return this.#btw(p.args)
+      case 'subagents':
+        return this.#subagents(p.args)
     }
+  }
+
+  // ---------------------------------------------------------------- /btw
+
+  /** a side question: answered from the conversation so far, on the side, while the agent keeps going */
+  #btw(arg: string): void {
+    const t = this.#t
+    const q = arg.trim()
+    if (!q) {
+      this.#r.note("/btw <question> asks on the side: answered from the conversation so far, without interrupting the agent or becoming part of the conversation")
+      return
+    }
+    this.#r.note(`asking on the side${this.#busy ? ' (the agent keeps working)' : ''}…`)
+    void (async () => {
+      try {
+        const r = await this.#rt.btw(q)
+        const body = r.text || (r.wantedTools ? "(answering that would take tools; ask it in the conversation instead)" : '(no answer came back)')
+        const head = t.accent('btw') + t.dim(` · ${q.length > 70 ? q.slice(0, 69) + '…' : q}`)
+        this.#r.print([head, ...body.split('\n').map((l) => t.dim('│ ') + l), t.dim(`╰ off the record · ${fmtCost(r.costUsd)}`)], 'notice')
+      } catch (err) {
+        this.#r.print(t.red(`${GLYPH.fail} /btw: ${(err as Error).message}`), 'notice')
+      }
+      this.#refreshPrompt()
+    })()
+  }
+
+  // ---------------------------------------------------------------- /subagents
+
+  #subLine(s: SubagentInfo, i: number): string {
+    const t = this.#t
+    const now = Date.now()
+    const state = s.status === 'running' ? t.accent(`running ${fmtSecs(now - s.startedAt)}`) : s.status === 'done' ? t.green(`done in ${fmtSecs((s.endedAt ?? now) - s.startedAt)}`) : t.red('stopped')
+    const task = s.task.replace(/\s+/g, ' ').trim()
+    return `  ${t.accent(String(i + 1).padStart(2))}  ${s.id.padEnd(6)} ${state}  ${t.dim(`${s.tools} tools · ${s.kind}`)}  ${truncate(task, Math.max(20, this.#screen.columns - 52))}`
+  }
+
+  #subDetail(s: SubagentInfo): string[] {
+    const t = this.#t
+    const now = Date.now()
+    const state = s.status === 'running' ? `running ${fmtSecs(now - s.startedAt)}` : s.status === 'done' ? `done in ${fmtSecs((s.endedAt ?? now) - s.startedAt)}` : 'stopped'
+    const out = [t.accent(s.id) + t.dim(` · ${s.kind} · ${state} · ${s.tools} tools${s.costUsd ? ` · ${fmtCost(s.costUsd)}` : ''}`)]
+    const task = s.task.trim().split('\n')
+    out.push(t.dim('task: ') + task.slice(0, 4).join(' ').slice(0, 400) + (task.length > 4 || task.join(' ').length > 400 ? t.dim(' …') : ''))
+    const steps = s.activity.slice(-15)
+    if (steps.length) {
+      out.push(t.dim(`steps${s.activity.length > 15 ? ` (last 15 of ${s.activity.length})` : ''}:`))
+      for (const a of steps) {
+        const mark = a[0]
+        const rest = a.slice(2)
+        const m = mark === '✓' ? t.green(mark) : mark === '✗' ? t.red(mark) : mark === '!' ? t.yellow(mark) : t.accent(mark)
+        out.push(`  ${m} ${t.muted(truncate(rest, this.#screen.columns - 6))}`)
+      }
+    } else out.push(t.dim('no steps yet'))
+    if (s.report && s.status !== 'running') {
+      const lines = s.report.trim().split('\n')
+      out.push(t.dim('report:'))
+      for (const l of lines.slice(0, 12)) out.push('  ' + l)
+      if (lines.length > 12) out.push(t.dim(`  … ${lines.length - 12} more lines (the main agent has all of it)`))
+    }
+    return out
+  }
+
+  /** the user's words for a running subagent; nothing when they press enter */
+  async #tellSubagent(s: SubagentInfo): Promise<void> {
+    const t = this.#t
+    const text = await this.#question<string | null>(
+      [t.dim(`a note for ${s.id}: it arrives at its next step, as coming from you (enter to skip)`)],
+      t.dim(`tell ${s.id} `) + t.accent(GLYPH.prompt + ' '),
+      (line) => ({ done: true, value: line.trim() || null }),
+      null,
+    )
+    if (!text) return
+    const err = this.#rt.tellSubagent(s.id, text)
+    this.#r.note(err ?? `${GLYPH.sent} sent to ${s.id} · it arrives at its next step`)
+  }
+
+  async #subagents(arg: string): Promise<void> {
+    const t = this.#t
+    const list = this.#rt.subagents()
+    if (!list.length) {
+      this.#r.note('no subagents yet this session. they show up here when the agent hands work off (delegate)')
+      return
+    }
+    const [idArg, ...words] = arg.trim().split(/\s+/).filter(Boolean)
+    const find = (x: string) => list.find((s) => s.id === x || s.id === `sub-${x}`)
+    if (idArg) {
+      const s = find(idArg)
+      if (!s) {
+        this.#r.note(`no subagent ${idArg}. there are: ${list.map((x) => x.id).join(', ')}`)
+        return
+      }
+      if (words.length) {
+        const err = this.#rt.tellSubagent(s.id, words.join(' '))
+        this.#r.note(err ?? `${GLYPH.sent} sent to ${s.id} · it arrives at its next step`)
+        return
+      }
+      this.#r.print(this.#subDetail(s), 'info')
+      if (s.status === 'running') await this.#tellSubagent(s)
+      return
+    }
+    const running = list.filter((s) => s.status === 'running').length
+    const header = [t.dim(`subagents this session · ${running} running`), ...list.map((s, i) => this.#subLine(s, i)), t.dim('  pick one to see its steps (and tell it something if it is running) · enter closes')]
+    const pick = await this.#question<SubagentInfo | null>(
+      header,
+      t.dim('subagent ') + t.accent(GLYPH.prompt + ' '),
+      (line) => {
+        const v = line.trim()
+        if (!v) return { done: true, value: null }
+        const n = Number(v)
+        const s = Number.isInteger(n) && n >= 1 && n <= list.length ? list[n - 1] : find(v)
+        return s ? { done: true, value: s } : { done: false, say: [t.yellow(`pick 1-${list.length} or an id, or press enter`)] }
+      },
+      null,
+    )
+    if (!pick) return
+    // it may have moved on while the menu was open
+    const fresh = this.#rt.subagents().find((s) => s.id === pick.id) ?? pick
+    this.#r.print(this.#subDetail(fresh), 'info')
+    if (fresh.status === 'running') await this.#tellSubagent(fresh)
   }
 
   /** a fresh session in the same workspace, same model / effort / mode / speed. the old one stays resumable */

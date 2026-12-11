@@ -385,6 +385,21 @@ export type AgentEvent =
 
 // ---------------------------------------------------------------- runtime (what the ui drives)
 
+export interface SubagentInfo {
+  id: string
+  kind: 'explore' | 'work'
+  task: string
+  status: 'running' | 'done' | 'failed'
+  startedAt: number
+  endedAt?: number
+  tools: number
+  costUsd: number
+  /** recent tool calls and messages, oldest first: "✓ $ rg foo", "✗ read x: not found", "→ sub-2: …" */
+  activity: string[]
+  /** the last final report, when it has finished */
+  report?: string
+}
+
 export interface SessionStats {
   model: string
   effort: Effort
@@ -414,6 +429,15 @@ export interface RuntimeHandle {
   interject(text: string): boolean
   /** the text of the last finished answer ('' before the first) */
   lastAnswer(): string
+  /**
+   * /btw: answer a side question from the current conversation without adding it to the
+   * conversation or interrupting the agent. the answer is off the record
+   */
+  btw(question: string, signal?: AbortSignal): Promise<{ text: string; costUsd: number; wantedTools: boolean }>
+  /** subagents of this session, newest last */
+  subagents(): SubagentInfo[]
+  /** the user's words to a running subagent (arrive at its next step). an error message when it can't take them */
+  tellSubagent(id: string, text: string): string | null
   /**
    * context the user produced themselves (a `!` shell command's output): it reaches the model
    * with the next message, or at the next step when a turn is running. no request of its own

@@ -258,15 +258,17 @@ describe('renderer', () => {
     assert.match(s.raw, /\x1b\[3;38;2;108;112;134m/) // italic dim
   })
 
-  test('subagents are indented, and only their tools and notices show', () => {
+  test("subagents don't flood the screen: their tools and chatter stay off it, warnings show", () => {
     const s = render([
       { type: 'text', agentId: 'sub-1', delta: 'internal monologue' },
       ...toolCall('x', 'read', 'read a.ts', ok('a.ts  (lines 1-3 of 3)'), { agentId: 'sub-1' }),
+      ...toolCall('y', 'bash', '$ rg foo', ok('x'), { agentId: 'sub-1' }),
+      { type: 'notice', agentId: 'sub-1', level: 'info', text: 'routine' },
       { type: 'notice', agentId: 'sub-1', level: 'warn', text: 'slow disk' },
       { type: 'turn_end', agentId: 'sub-1', stopReason: 'end_turn', receipt: receipt() },
     ])
-    assert.doesNotMatch(s.text, /internal monologue/)
-    assert.deepEqual(s.text.trim().split('\n'), ['sub-1 › ● read a.ts  ✓ 3 lines', '  sub-1 › ! slow disk'])
+    assert.doesNotMatch(s.text, /internal monologue|read a\.ts|rg foo|routine/)
+    assert.deepEqual(s.text.trim().split('\n'), ['sub-1 › ! slow disk'])
   })
 
   test('streams text with markdown and spaces blocks apart', () => {
@@ -359,9 +361,9 @@ describe('renderer', () => {
   })
 
   test('notices in the middle of streamed text break the line, then text resumes', () => {
-    const s = render([main({ type: 'text', delta: 'half a sent' }), { type: 'notice', agentId: 'sub-2', level: 'info', text: 'hi' }, main({ type: 'text', delta: 'ence.' }), main({ type: 'block_end' })])
+    const s = render([main({ type: 'text', delta: 'half a sent' }), { type: 'notice', agentId: 'sub-2', level: 'warn', text: 'hi' }, main({ type: 'text', delta: 'ence.' }), main({ type: 'block_end' })])
     // the unfinished word waited, so it isn't split around the notice
-    assert.equal(s.text, 'half a\n\n  sub-2 › · hi\nsentence.\n')
+    assert.equal(s.text, 'half a\n\n  sub-2 › ! hi\nsentence.\n')
   })
 })
 
@@ -739,6 +741,61 @@ describe('repl', () => {
     assert.match(out, /new session · the last one is still there: tack -r 20261211-1300-new0/)
     // the banner after /new doesn't say "resumed"
     assert.match(out, /\n(?!resumed ).*session 20261211-1300-new0\n/)
+  })
+
+  test('/btw answers on the side, off the record', async () => {
+    const rt = new FakeRuntime({ dataDir: dataDir(), scripts: [] })
+    rt.btwAnswers.push('it was parse.ts,\nline 40')
+    const r = startRepl(rt)
+    r.type('/btw which file was it again?')
+    await until(() => /off the record/.test(r.out()))
+    r.type('/btw')
+    await until(() => /\/btw <question> asks on the side/.test(r.out()))
+    r.end()
+    await r.done
+    assert.deepEqual(rt.btwAsked, ['which file was it again?'])
+    assert.deepEqual(rt.sent, [], 'nothing went into the conversation')
+    assert.match(r.out(), /btw · which file was it again\?\n│ it was parse\.ts,\n│ line 40\n╰ off the record · \$0\.002/)
+  })
+
+  test('/subagents lists them, shows one, and passes the user a note to a running one', async () => {
+    const rt = new FakeRuntime({ dataDir: dataDir(), scripts: [] })
+    const now = Date.now()
+    rt.subagentList = [
+      { id: 'sub-1', kind: 'explore', task: 'find the router', status: 'done', startedAt: now - 70_000, endedAt: now - 10_000, tools: 12, costUsd: 0.02, activity: ['✓ $ rg router', '✓ read src/router.ts'], report: 'src/router.ts:12' },
+      { id: 'sub-2', kind: 'work', task: 'fix the tests\nall of them', status: 'running', startedAt: now - 30_000, tools: 4, costUsd: 0, activity: ['✓ $ npm test', '✗ edit a.ts: old_string not found', '← sub-1: the router moved'] },
+    ]
+    const r = startRepl(rt)
+    r.type('/subagents')
+    await until(() => /pick one to see its steps/.test(r.out()))
+    r.type('2')
+    await until(() => /a note for sub-2/.test(r.out()))
+    r.type('skip the flaky one')
+    await until(() => rt.told.length === 1)
+    r.type('/agents 1')
+    await until(() => /report:/.test(r.out()))
+    r.type('/subagents sub-2 also run lint')
+    await until(() => rt.told.length === 2)
+    r.type('/subagents sub-1 hi')
+    await until(() => /sub-1 has finished/.test(r.out()))
+    r.end()
+    await r.done
+    const out = r.out()
+    assert.match(out, /subagents this session · 1 running/)
+    assert.match(out, / {3}1 {2}sub-1 {2}done in 1m00s {2}12 tools · explore {2}find the router/)
+    assert.match(out, / {3}2 {2}sub-2 {2}running 30s {2}4 tools · work {2}fix the tests all of them/)
+    assert.match(out, /sub-2 · work · running \d+s · 4 tools\ntask: fix the tests all of them\nsteps:\n {2}✓ \$ npm test\n {2}✗ edit a\.ts: old_string not found\n {2}← sub-1: the router moved/)
+    assert.match(out, /report:\n {2}src\/router\.ts:12/)
+    assert.deepEqual(rt.told, [{ id: 'sub-2', text: 'skip the flaky one' }, { id: 'sub-2', text: 'also run lint' }])
+  })
+
+  test('/subagents with none yet says how they appear', async () => {
+    const rt = new FakeRuntime({ dataDir: dataDir(), scripts: [] })
+    const r = startRepl(rt)
+    r.type('/subagents')
+    await until(() => /no subagents yet this session/.test(r.out()))
+    r.end()
+    await r.done
   })
 
   test('/new without a way to start one says so', async () => {

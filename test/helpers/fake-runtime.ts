@@ -11,6 +11,7 @@ import type {
   RestoreResult,
   RuntimeHandle,
   SessionStats,
+  SubagentInfo,
   TackConfig,
   ToolResult,
   TurnReceipt,
@@ -171,6 +172,25 @@ export class FakeRuntime implements RuntimeHandle {
   }
 
   answer = ''
+  btwAnswers: string[] = []
+  btwAsked: string[] = []
+  subagentList: SubagentInfo[] = []
+  told: Array<{ id: string; text: string }> = []
+  async btw(question: string): Promise<{ text: string; costUsd: number; wantedTools: boolean }> {
+    this.btwAsked.push(question)
+    return { text: this.btwAnswers.shift() ?? 'side answer', costUsd: 0.002, wantedTools: false }
+  }
+  subagents(): SubagentInfo[] {
+    return this.subagentList
+  }
+  tellSubagent(id: string, text: string): string | null {
+    const s = this.subagentList.find((x) => x.id === id)
+    if (!s) return `there's no subagent ${id}`
+    if (s.status !== 'running') return `${id} has finished`
+    this.told.push({ id, text })
+    return null
+  }
+
   lastAnswer(): string {
     return this.answer
   }

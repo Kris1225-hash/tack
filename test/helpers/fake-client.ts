@@ -87,6 +87,8 @@ export class FakeClient {
   delayMs = 0
   /** per-request delays by request index (0-based); wins over delayMs */
   delayAt = new Map<number, number>()
+  /** called as request n (0-based) goes out: lets a test act while an agent is mid-turn */
+  onRequest?: (n: number) => void
   constructor(script: Scripted[]) {
     this.#script = [...script]
   }
@@ -101,6 +103,7 @@ export class FakeClient {
       stream: (params: Params, opts?: { signal?: AbortSignal }) => {
         // snapshot exactly what was sent (the transcript is frozen, but be safe)
         this.requests.push(JSON.parse(JSON.stringify(params)) as Params)
+        this.onRequest?.(this.requests.length - 1)
         const next = this.#script.shift()
         if (!next) throw new Error('fake client: no scripted response left')
         return new FakeStream(next, params, opts?.signal, this.delayAt.get(this.requests.length - 1) ?? this.delayMs)

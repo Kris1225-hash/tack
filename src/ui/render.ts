@@ -81,6 +81,8 @@ export class Renderer {
   #composing: { name: string; agentId: string; since: number; bytes: number } | null = null
   #pulseShown = false
   #running = new Map<string, { name: string; summary: string; since: number }>()
+  /** subagents: their tool calls don't print (they flooded the screen); they're counted here for the status line */
+  #subs = new Map<string, { tools: number; active: boolean }>()
 
   /** call every ~250ms. paused: an approval or question owns the prompt */
   tick(now = Date.now(), paused = false): void {
@@ -97,13 +99,20 @@ export class Renderer {
     const t = this.#t
     let line: string
     const tools = [...this.#running.values()]
+    const subs = [...this.#subs.entries()].filter(([, x]) => x.active)
+    const subPart = subs.length ? ' · ' + subs.map(([id, x]) => `${id} ${x.tools} tool${x.tools === 1 ? '' : 's'}`).join(', ') + ' · /subagents to look in' : ''
     if (this.#composing) {
       const c = this.#composing
       line = this.#prefix(c.agentId) + `${t.accent(frame)} ${t.dim(`${verb(c.name)}…${c.bytes ? ` ${fmtBytes(c.bytes)}` : ''} · ${fmtSecs(now - c.since)}`)}`
     } else if (tools.length) {
       const oldest = tools.reduce((a, b) => (a.since < b.since ? a : b))
-      const what = tools.length === 1 ? truncate(oldest.summary, Math.max(20, this.width - 40)) : `${tools.length} tools (${[...new Set(tools.map((x) => x.name))].join(', ')})`
-      line = `${t.accent(frame)} ${t.dim(`running ${what} · ${fmtSecs(now - oldest.since)}`)}`
+      const allDelegates = subs.length > 0 && tools.every((x) => x.name === 'delegate')
+      const what = allDelegates
+        ? `${subs.length} subagent${subs.length === 1 ? '' : 's'}`
+        : tools.length === 1
+          ? truncate(oldest.summary, Math.max(20, this.width - 40 - subPart.length))
+          : `${tools.length} tools (${[...new Set(tools.map((x) => x.name))].join(', ')})`
+      line = `${t.accent(frame)} ${t.dim(truncate(`running ${what} · ${fmtSecs(now - oldest.since)}${subPart}`, this.width - 3))}`
     } else {
       line = `${t.accent(frame)} ${t.dim(`thinking · ${fmtSecs(now - this.#lastEvent)}`)}${t.dim(` · turn ${fmtSecs(now - (this.#busySince ?? now))} · ctrl-c interrupts`)}`
     }
@@ -113,11 +122,23 @@ export class Renderer {
 
   handle(ev: AgentEvent): void {
     const main = ev.agentId === 'main'
+    // a subagent's routine progress only feeds the status line; what it found comes back
+    // through the delegate result, and /subagents shows the details
+    if (!main && (['tool_start', 'tool_end', 'tool_input', 'server_tool', 'block_end', 'text', 'thinking', 'usage', 'turn_start', 'turn_end'].includes(ev.type) || (ev.type === 'review' && ev.decision === 'allow') || (ev.type === 'notice' && ev.level === 'info'))) {
+      const x = this.#subs.get(ev.agentId) ?? { tools: 0, active: false }
+      if (ev.type === 'tool_start' || ev.type === 'turn_start') x.active = true
+      if (ev.type === 'tool_end') x.tools++
+      if (ev.type === 'turn_end') x.active = false
+      this.#subs.set(ev.agentId, x)
+      if (ev.type !== 'usage') this.#lastEvent = Date.now()
+      return
+    }
     if (ev.type !== 'usage') this.#lastEvent = Date.now()
     if (main && ev.type === 'turn_start') this.#busySince = Date.now()
     if (main && ev.type === 'turn_end') {
       this.#busySince = null
       this.#running.clear()
+      this.#subs.clear()
     }
     if (ev.type === 'tool_start') this.#running.set(ev.id, { name: ev.name, summary: ev.summary || ev.name, since: Date.now() })
     if (ev.type === 'tool_end') this.#running.delete(ev.id)
@@ -415,7 +436,7 @@ export class Renderer {
   }
 }
 
-function fmtSecs(ms: number): string {
+export function fmtSecs(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000))
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
 }

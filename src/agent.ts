@@ -408,6 +408,49 @@ export class Agent {
     }
   }
 
+  /**
+   * /btw: one extra request on the side, built from the conversation as it stands (with
+   * tools that are still running answered by a placeholder) plus the question. the same
+   * system, tools and prefix as the main loop, so it reads from the prompt cache. nothing
+   * is added to the transcript: the main task never sees the exchange
+   */
+  async sideQuestion(question: string, signal?: AbortSignal): Promise<{ text: string; costUsd: number; wantedTools: boolean }> {
+    const msgs = [...this.transcript.messages, ...this.#pending] as Array<{ role: string; content: unknown }>
+    const ask = `<side_question>\nThe user asks this on the side while you work. Answer briefly from what you already know, without tools. It's off the record: the main task won't see this exchange, so don't change plans because of it.\n\n${question}\n</side_question>`
+    const blocks = (c: unknown) => (typeof c === 'string' ? [{ type: 'text', text: c }] : [...(c as unknown[])])
+    const last = msgs.at(-1)
+    let messages: unknown[]
+    if (last?.role === 'assistant') {
+      const uses = blocks(last.content).filter((b) => (b as { type: string }).type === 'tool_use') as Array<{ id: string }>
+      const results = uses.map((u) => ({ type: 'tool_result', tool_use_id: u.id, content: '[still running when the user asked a side question]' }))
+      messages = [...msgs, { role: 'user', content: [...results, { type: 'text', text: ask }] }]
+    } else if (last?.role === 'user') {
+      messages = [...msgs.slice(0, -1), { ...last, content: [...blocks(last.content), { type: 'text', text: ask }] }]
+    } else {
+      messages = [...msgs, { role: 'user', content: ask }]
+    }
+    const { params } = buildRequest({
+      model: this.model,
+      config: this.#d.config,
+      system: this.transcript.header.system,
+      tools: this.transcript.header.tools,
+      messages: messages as never,
+      container: this.#container,
+      baseEffort: this.#initialEffort(),
+      isSubagent: !!this.#d.isSubagent,
+    })
+    params.max_tokens = Math.min(params.max_tokens, 8000)
+    const msg = await this.#d.client.beta.messages.stream(params, { signal }).finalMessage()
+    const usd = costOf(msg.model ?? this.model, msg.usage)
+    this.totals.costUsd += usd
+    const text = msg.content
+      .filter((b) => b.type === 'text')
+      .map((b) => (b as { text: string }).text)
+      .join('')
+      .trim()
+    return { text, costUsd: usd, wantedTools: msg.content.some((b) => b.type === 'tool_use') }
+  }
+
   /** the session's top-level effort never changes after the first request (cache) */
   #initialEffort(): Effort {
     return this.#d.baseEffort
