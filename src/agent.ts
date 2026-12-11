@@ -555,6 +555,8 @@ export class Agent {
               result = { isError: true, content: `${spec.name} crashed: ${(err as Error).message ?? String(err)}` }
             }
             result = this.#cap(result, spec.name, p.block.id)
+            // tools that call a model themselves (the browser's page filter) report what it cost
+            if (typeof result.meta?.costUsd === 'number') this.totals.costUsd += result.meta.costUsd
             if (result.meta?.command !== undefined) {
               this.#commands.push({ command: String(result.meta.command), exitCode: result.meta.exitCode ?? null, ms: Date.now() - t0 })
             }

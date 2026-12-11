@@ -170,6 +170,11 @@ export class FakeRuntime implements RuntimeHandle {
     return this.modelList
   }
 
+  answer = ''
+  lastAnswer(): string {
+    return this.answer
+  }
+
   contexts: string[] = []
   addContext(text: string): 'next_message' | 'next_step' {
     this.contexts.push(text)

@@ -120,7 +120,7 @@ export interface ToolResult {
   /** ui-only extras. never sent to the model */
   display?: ToolDisplay
   /** structured facts for receipts/logs (e.g. shell sets {command, exitCode}). never sent to the model */
-  meta?: { command?: string; exitCode?: number | null; [k: string]: unknown }
+  meta?: { command?: string; exitCode?: number | null; costUsd?: number; [k: string]: unknown }
 }
 
 export type ToolDisplay =
@@ -318,6 +318,13 @@ export interface TackConfig {
   /** the model that reviews calls in review mode (or when you hand one to it) */
   reviewerModel: string
   reviewerEffort: Effort
+  /** sites whose pages reach the model unfiltered (still wrapped as untrusted content). user config only */
+  trustedSites: string[]
+  /** model that screens pages from untrusted sites for prompt injection */
+  pageFilterModel: string
+  /** chrome for testing binary; default: the one `tack install-browser` put in dataDir */
+  browserPath?: string
+  browserHeadless: boolean
   /** 'fast' = fast mode (opus 5.5, fable/mythos 5.2): ~2.5x output speed at premium prices */
   speed: 'standard' | 'fast'
   /** workspaces whose .tack/config.json may start mcp servers and add allow rules */
@@ -390,6 +397,8 @@ export interface RuntimeHandle {
   send(text: string, images?: string[]): Promise<void>
   /** steer a running turn: the text reaches the model at its next tool round. false if idle */
   interject(text: string): boolean
+  /** the text of the last finished answer ('' before the first) */
+  lastAnswer(): string
   /**
    * context the user produced themselves (a `!` shell command's output): it reaches the model
    * with the next message, or at the next step when a turn is running. no request of its own

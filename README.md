@@ -69,11 +69,14 @@ configure with `reviewerModel` / `reviewerEffort`.
 - **`bash`**: a fresh process per call. `cd` carries over only when the command succeeds inside the workspace, stdin is closed, and ANSI codes and progress bars are stripped. long output keeps both head and tail, with the full log saved to a file. **commands that outlive their timeout move to the background instead of being killed**
 - **`job`**: background jobs with `ready_pattern` / `notify_pattern`. exits and matches reach the model as system messages, so it never has to poll
 - **`term`**: real terminals the agent can see and type into: tuis, repls, debuggers, installers that prompt. they run on a private tmux server, and snapshots are a numbered text grid with highlighted text wrapped in `⟦ ⟧`, since "which item is selected" usually lives only in color. `send` returns the screen once it settles, and `wait` blocks on a pattern, the screen going quiet, or exit. input typed into a shell pane is classified like a bash command when you press enter. **you can attach and watch, or take over**: `tmux -L tack-<session> attach -t t1`
+- **`code`**: language servers (gopls, rust-analyzer, sourcekit-lsp, typescript-language-server, pyright, whichever are installed), started on first use and stopped with the session. `diagnostics` for a file or a whole directory, `definition`, `references`, `hover`, all as `path:line:col` lines. the model names a symbol on a line instead of counting columns, and edits on disk are picked up on the next call. servers are never allowed to edit files
+- **`browser`**: chrome for testing over the devtools protocol, on tack's own profile (never your chrome or its cookies). pages come back as accessibility-tree text with refs (`[12] button "Sign in"`), and screenshots happen only when asked. reading is read, clicking and typing are local, and **submitting a POST form, typing a password or card number, signing in, buying, posting or uploading is outward, so it asks**. every page is wrapped in `<untrusted_content source="…">`. pages from sites not on your `trustedSites` go through a sonnet 5.5 filter first, which can only *delete* lines (it answers with line ranges and a fixed category, never text). if the filter fails, you get an error, never the raw page. filtered results are cached per url + content hash, and screenshots of untrusted pages are screened too. the filter is an extra layer: permissions still decide what happens
+- **`app`** (macOS): build with xcodebuild (long builds go to the background like bash), boot a simulator, install and launch, screenshot, stop; mac apps launch with their output logged. reading and driving the UI goes through the accessibility api (`[4] button "Save"`), which needs the Accessibility permission for your terminal
 - **`delegate`**: subagents with a clean context, a cheap model for exploring, and resumable with `continue_id`. read-only explorers fan out in parallel
 - **`todos`, `ask_user`**: a live checklist, and structured questions for decisions that are yours
 - **`report_problem`** (headless runs only): the agent's way to say "this task or environment is broken" instead of guessing
 - **`memory`**: anthropic's `memory_20250818` (claude is trained on its protocol), mapped to `/memories/user/` (about you, across projects) and `/memories/project/` (this workspace)
-- **`web_search` / `web_fetch`**: anthropic server tools, deferred behind tool search, so they cost nothing until the agent looks for them
+- **`web_search` / `web_fetch`**: anthropic server tools, deferred behind tool search, so they cost nothing until the agent looks for them. so are `browser` and `app`; `code` is loaded up front only in a workspace with files an installed language server handles
 - **mcp**: local stdio servers. their tools are `defer_loading`'d behind tool search, so 50 MCP tools don't flood the context or bust the cache
 
 every result follows one house style: workspace-relative paths, bracketed footers, explicit empty results, and errors written as `Error: … / Next: …`.
@@ -97,7 +100,7 @@ at the end of every turn tack prints what *actually* happened: files changed (fr
 
 tack follows anthropic's "unhobbling agent harnesses" guidance and was audited with `/claude-api harness-audit` + `prompt-audit`. what that means in practice:
 
-- **no rituals in the prompt**: no "verify your work", no fixed process steps, no boosters, no plan check-ins or "say something" nudges. the system prompt is ~580 tokens of facts and boundaries, and depth is controlled with `effort` (default `medium`, opus 5.5's documented default)
+- **no rituals in the prompt**: no "verify your work", no fixed process steps, no boosters, no plan check-ins or "say something" nudges. the system prompt is ~640 tokens of facts and boundaries, and depth is controlled with `effort` (default `medium`, opus 5.5's documented default)
 - **few, general tools**: search goes through `bash` (`rg`, `fd`); no overlapping `glob`/`grep` (`"searchTools": true` brings them back) and no messaging tool
 - **every token on every request is measured** with `count_tokens`. the web tools use the basic variants deferred behind tool search instead of the dynamic-filtering pair (~6.7k on every request, deferred or not)
 - **memory is inlined** into the first message, so there's no `memory view` round trip at the start of each session, and the `memory` tool itself (1.4k tokens when loaded) is deferred: it's found through tool search when there's something to save
@@ -111,6 +114,8 @@ tack follows anthropic's "unhobbling agent harnesses" guidance and was audited w
 | web + memory (now deferred) + tool search | 8,169 | 1,992 |
 | first-message preamble | 12,856 | 519 |
 | **total** | **29,720** | **6,964** (−77%) |
+
+adding `code`, `browser` and `app` cost +54 tokens of prompt (the `<untrusted_content>` rule and a pointer to tool search) and +43 for `term resize`. browser and app are deferred, so they cost 0 per request until tool search loads them; `code` adds 326, but only where it's loaded. `node scripts/measure-tokens.ts <workspace> <data dir>` reruns the numbers.
 
 ## install
 
@@ -134,13 +139,16 @@ tack -p --json "…"            # ndjson event stream
 tack -r                       # resume the latest session here (cache + thinking survive)
 tack sessions
 tack models [--refresh]       # what your key can use; ⚡ = fast mode
+tack install-browser          # chrome for testing for the browser tool (~150 MB from google, rate-capped)
 ```
 
 flags: `-m/--model`, `-e/--effort low|medium|high|xhigh|max`, `--mode plan|ask|auto|review|trusted|yolo`, `--plan`, `--review`, `--yolo`, `--fast`, `--display updates|summarized|omitted`, `--budget <tokens>` (task budgets beta), `--no-web`, `--no-mcp`, `--strict`.
 
-in the repl: type `/` for a live list of commands (↑↓ to choose, tab completes, enter runs, esc hides). `!<command>` runs something in your own shell and claude sees its output with your next message (capped; no extra request). type while claude works and your message reaches it at its next step. `/model` (picker), `/fast`, `/effort`, `/mode`, `/undo`, `/rewind`, `/diff`, `/cost`, `/plan`, `/image <path>`, `/help`.
+in the repl: type `/` for a live list of commands (↑↓ to choose, tab completes, enter runs, esc hides). `!<command>` runs something in your own shell and claude sees its output with your next message (capped; no extra request). type while claude works and your message reaches it at its next step. `/model` (picker), `/fast`, `/effort`, `/mode`, `/undo`, `/rewind`, `/diff`, `/cost`, `/plan`, `/image <path>`, `/copy [n]` (the last answer, or its nth code block, to the clipboard), `/help`. **ctrl+v** pastes an image from the clipboard into your next message.
 
-`tack -p` writes only the final answer to stdout when stdout is piped (`tack -p "…" | pbcopy`). narration and tool lines go to stderr.
+`man` works through bash as plain text (no overstrike), long pages say how to grep for the part you want, and a usage error points the model at `man <cmd>` / `--help` instead of more flag guessing, with a note when the command is a BSD tool whose flags differ from GNU's.
+
+`tack -p` writes only the final answer to stdout when stdout is piped (`tack -p "…" | pbcopy`). tool lines and the status go to stderr, plus the model's narration between tool calls when stderr is a terminal (a program capturing both streams doesn't get the narration).
 
 ## config
 
@@ -157,11 +165,14 @@ in the repl: type `/` for a live list of commands (↑↓ to choose, tab complet
   "permissionMode": "auto",
   "compactAt": 250000,
   "shellRules": { "allow": ["make *"], "ask": ["docker *"], "deny": ["git push --force*"] },
+  "trustedSites": ["mysite.dev", "*.mysite.dev"],
   "mcpServers": {
     "kagi": { "command": "uv", "args": ["run", "--directory", "/opt/kagi-mcp", "server.py"] }
   }
 }
 ```
+
+`trustedSites` adds to `localhost`, `127.0.0.1`, `::1` and `*.localhost`: pages from those reach the model without the filter (still wrapped as untrusted content). only your own config can set it. `pageFilterModel` (default sonnet 5.5), `browserHeadless` (default true) and `browserPath` tune the browser.
 
 a repo's `.tack/config.json` can only set safe keys: model, effort, `permissionMode` (tighten only), and deny/ask rules. its allow rules and `mcpServers` are ignored until you add the workspace to `trustedProjects` in your own config, so a cloned repo can't pre-approve commands or start processes.
 
@@ -185,10 +196,13 @@ src/
   models.ts       model discovery + fast-mode probing, cached per credential
   shellclass.ts   classifies shell commands by effect
   mcp.ts          stdio mcp client -> deferred tools
-  tools/          fs (read/edit/write), shell (bash/job), term (tmux ptys), agentic (todos/ask/delegate/memory), report
+  tools/          fs (read/edit/write), shell (bash/job), term (tmux ptys), code + lsp (language servers),
+                  browser + chrome + page-filter (cdp, the injection filter), app + ax-helper.swift (xcode, simulators,
+                  accessibility), ax (accessibility tree → text with refs), agentic (todos/ask/delegate/memory), report
   ui/             scrollback-native terminal repl, renderer, headless runner
 research/         what this design is based on
-test/             node:test suites (npm test), incl. a fake streaming client for the loop
+test/             node:test suites (npm test), incl. a fake streaming client for the loop and a fake language server
+scripts/          measure-tokens.ts (count_tokens on a real first request)
 ```
 
 ## tests

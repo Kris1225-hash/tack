@@ -37,7 +37,8 @@ export const COMMANDS: SlashCommand[] = [
   { name: 'diff', help: 'files changed this session', whileBusy: true },
   { name: 'cost', aliases: ['stats'], help: 'tokens, cost and context use', whileBusy: true },
   { name: 'plan', help: "show the agent's current plan", whileBusy: true },
-  { name: 'image', args: '<path…>', help: 'attach images to your next message', whileBusy: true },
+  { name: 'image', args: '<path…>', help: 'attach images to your next message (or ctrl+v an image from the clipboard)', whileBusy: true },
+  { name: 'copy', args: '[n]', help: 'copy the last answer to the clipboard; /copy n copies its nth code block', whileBusy: true },
   { name: 'sessions', help: 'how to list and resume sessions', whileBusy: true },
   { name: 'exit', aliases: ['quit'], help: 'leave (ctrl-d works too)', whileBusy: true },
 ]

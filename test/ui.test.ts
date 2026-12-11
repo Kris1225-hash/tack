@@ -652,10 +652,20 @@ describe('headless', () => {
     // piped stdout carries only the answer (raw markdown); narration before tool calls goes to stderr
     assert.equal(out.text, 'the answer is **42**.\n')
     assert.doesNotMatch(out.text, /sub chatter|let me look/)
-    assert.equal(err.text.split('\n')[0], '  let me look.')
-    assert.equal(err.text.split('\n')[1], '● read a.ts  ✓ 3 lines')
+    // stderr isn't a terminal here (a program captured it), so no narration, just tool lines + status
+    assert.doesNotMatch(err.text, /let me look/)
+    assert.equal(err.text.split('\n')[0], '● read a.ts  ✓ 3 lines')
     assert.match(err.text, /cut off at max_tokens/)
     assert.doesNotMatch(err.text, /\x1b/) // plain when stderr isn't a tty
+  })
+
+  test('text mode with stdout piped but stderr a terminal: narration shows on stderr', async () => {
+    const rt = new FakeRuntime({ scripts: [script('end_turn')] })
+    const out = capture()
+    const err = Object.assign(capture(), { isTTY: true, columns: 100 })
+    await runHeadless(rt, 'q', { json: false, stdout: out, stderr: err })
+    assert.equal(out.text, 'the answer is **42**.\n')
+    assert.match(stripAnsi(err.text), /^ {2}let me look\.\n/)
   })
 
   test('a failing send exits 1 and still reports a result', async () => {
@@ -935,5 +945,14 @@ describe('the / menu and ! shell mode', async () => {
     assert.match(big, /status="killed/)
     assert.match(big, /chars omitted/)
     assert.ok(big.length < 9_000)
+  })
+})
+
+describe('clipboard helpers', async () => {
+  const { codeBlocks } = await import('../src/ui/clipboard.ts')
+  test('code blocks come out in order, without fences', () => {
+    const md = 'intro\n```ts\nconst a = 1\n```\nmid\n~~~\nplain\n~~~\n````md\n```inner```\n````\n'
+    assert.deepEqual(codeBlocks(md), ['const a = 1', 'plain', '```inner```'])
+    assert.deepEqual(codeBlocks('no code here'), [])
   })
 })

@@ -176,3 +176,18 @@ describe('token-efficient sends', () => {
     assert.match(renderDelta(t, screen(after), ''), /title/, 'never seen: the full screen')
   })
 })
+
+describe('term resize (real tmux)', { skip: !has && 'tmux not installed' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tack-term-rs-'))
+  const tm = new TerminalManager({ root: dir, sessionId: `rs-${process.pid}`, scratchDir: join(dir, 'scratch') })
+  const tool = termTool(tm)
+  const ctx = { root: dir, cwd: dir, signal: new AbortController().signal, toolUseId: 'x', agentId: 'main', emit: () => {} } as unknown as ToolContext
+  after(() => tm.shutdown())
+  test('resize changes the size the program sees (no stty / kill -WINCH needed)', async () => {
+    await tool.run({ action: 'start', command: `bash --norc --noprofile`, cols: 80, rows: 20 }, ctx)
+    const r = await tool.run({ action: 'resize', cols: 60, rows: 12 }, ctx)
+    assert.match(String(r.content), /60x12 · running.*resized to 60x12/)
+    const out = await tool.run({ action: 'send', text: 'stty size', keys: ['enter'] }, ctx)
+    assert.match(String(out.content), /12 60/)
+  })
+})

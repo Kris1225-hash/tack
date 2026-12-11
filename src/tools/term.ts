@@ -352,6 +352,16 @@ export class TerminalManager {
     await this.#tmux(args)
   }
 
+  /** resize the window (window-size is manual, so this sticks); the app gets SIGWINCH */
+  async resize(id: string, cols: number, rows: number): Promise<void> {
+    await this.#tmux(['resize-window', '-t', id, '-x', String(cols), '-y', String(rows)])
+    const t = this.#terms.get(id)
+    if (t) {
+      t.cols = cols
+      t.rows = rows
+    }
+  }
+
   async kill(id: string): Promise<void> {
     await this.#tmux(['kill-session', '-t', id]).catch(() => {})
     this.#terms.delete(id)
@@ -432,7 +442,7 @@ export function renderDelta(t: Term, s: Screen, seen: string, note?: string): st
 }
 
 interface TermInput {
-  action: 'start' | 'send' | 'snapshot' | 'wait' | 'kill' | 'list'
+  action: 'start' | 'send' | 'snapshot' | 'wait' | 'kill' | 'list' | 'resize'
   id?: string
   command?: string
   cwd?: string
@@ -463,6 +473,7 @@ export function termTool(tm: TerminalManager): ToolSpec<TermInput> {
   const classifyTerm = async (i: TermInput, ctx: ToolContext): Promise<Classification> => {
       if (i.action === 'snapshot' || i.action === 'wait' || i.action === 'list') return { effect: 'read' }
       if (i.action === 'kill') return { effect: 'local', reason: `stops terminal ${i.id}` }
+      if (i.action === 'resize') return { effect: 'local', reason: `resizes terminal ${i.id ?? ''}` }
       if (i.action === 'start') {
         const cwd = i.cwd ? resolvePath(ctx.root, i.cwd) : ctx.root
         return tm.classifyStart(i.command ?? '', cwd).cls
@@ -514,12 +525,13 @@ export function termTool(tm: TerminalManager): ToolSpec<TermInput> {
 - send {text?, keys?, repeat?, interval_ms?}: type text, then press keys (enter, esc, tab, up, ctrl-c, alt-x, f5, …), repeat times. Returns the rows that changed since you last saw the screen, once it settles (or after ~1.5s if it keeps moving).
 - snapshot {frames?, interval_ms?, scrollback?, ansi?}: the full screen. frames samples it repeatedly (later frames show only changed rows); ansi shows raw colour codes.
 - wait {pattern?, timeout?, quiet_ms?}: until a regex appears on screen, it goes quiet, or the program exits.
+- resize {cols, rows}: change the size (the program gets SIGWINCH); returns the redrawn screen.
 - kill, list. id can be left out when one terminal is open.
 Programs keep running between calls, and the final screen and exit status stay readable after exit. The user can attach and type too. A line run in a shell pane is checked like a bash command.`,
     input_schema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['start', 'send', 'snapshot', 'wait', 'kill', 'list'] },
+        action: { type: 'string', enum: ['start', 'send', 'snapshot', 'wait', 'kill', 'list', 'resize'] },
         id: { type: 'string' },
         command: { type: 'string' },
         cwd: { type: 'string' },
@@ -548,6 +560,7 @@ Programs keep running between calls, and the final screen and exit status stay r
       }
       if (i.action === 'wait') return `term ${i.id ?? ''} wait${i.pattern ? ` /${i.pattern}/` : ''}`
       if (i.action === 'snapshot' && (i.frames ?? 1) > 1) return `term ${i.id ?? ''} snapshot ×${i.frames}`
+      if (i.action === 'resize') return `term ${i.id ?? ''} resize ${i.cols ?? ''}x${i.rows ?? ''}`
       return `term ${i.action}${i.id ? ` ${i.id}` : ''}`
     },
 
@@ -555,7 +568,7 @@ Programs keep running between calls, and the final screen and exit status stay r
       const c = await classifyTerm(i, ctx)
       // keystrokes change what any other call would see (a snapshot of the same screen), so a
       // send never runs alongside anything, whatever its permission class
-      return i.action === 'send' ? { ...c, exclusive: true } : c
+      return i.action === 'send' || i.action === 'resize' ? { ...c, exclusive: true } : c
     },
     async run(i, ctx: ToolContext): Promise<ToolResult> {
       try {
@@ -702,6 +715,15 @@ Programs keep running between calls, and the final screen and exit status stay r
             }
             t.lastScreen = last.text
             return { content: renderScreen(t, last, reason) }
+          }
+          case 'resize': {
+            const t = need(i)
+            if ('content' in t) return t
+            if (!i.cols && !i.rows) return err('resize needs cols and/or rows.', 'pass cols (20-300) and/or rows (5-100).')
+            await tm.resize(t.id, i.cols ?? t.cols, i.rows ?? t.rows)
+            const s = await tm.settle(t.id, 300, 1500, ctx.signal)
+            t.lastScreen = s.text
+            return { content: renderScreen(t, s, `resized to ${t.cols}x${t.rows}`) }
           }
           case 'kill': {
             const t = need(i)

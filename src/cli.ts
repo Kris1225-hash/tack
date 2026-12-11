@@ -42,6 +42,7 @@ usage
   tack -r [id]                  resume the latest session here (or the one matching id)
   tack sessions                 list this workspace's sessions
   tack models [--refresh]       models your credential can use, and which run in fast mode
+  tack install-browser          download chrome for testing for the browser tool (~150 MB, from google)
 
 options
   -m, --model <id>              model (default claude-opus-5-5)
@@ -175,6 +176,13 @@ async function main(): Promise<number> {
       const fast = m.fast === true ? 'fast ⚡' : m.fast === null ? 'fast ?' : ''
       process.stdout.write(`  ${m.id.padEnd(w)}  ${ctx.padStart(4)} ctx  ${fast}${m.lifecycle === 'deprecated' ? '  (deprecated)' : ''}${m.id === config.model ? '  ← default' : ''}\n`)
     }
+    return 0
+  }
+
+  if (positionals[0] === 'install-browser' && positionals.length === 1) {
+    const config = loadConfig(workspaceRoot(process.cwd()), overrides)
+    const { installChrome } = await import('./tools/chrome.ts')
+    await installChrome(config.dataDir, (s) => process.stderr.write(s + '\n'))
     return 0
   }
 

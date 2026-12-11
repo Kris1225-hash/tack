@@ -20,6 +20,11 @@ import { reportProblemTool } from './tools/report.ts'
 import { FileLedgerImpl, fsTools } from './tools/fs.ts'
 import { ProcessManager, shellTools } from './tools/shell.ts'
 import { TerminalManager, termTool } from './tools/term.ts'
+import { codeTool, sourceFiles } from './tools/code.ts'
+import { BrowserSession, browserTool } from './tools/browser.ts'
+import { PageFilter } from './tools/page-filter.ts'
+import { AppSession, appTool } from './tools/app.ts'
+import { LspManager, SERVERS, findServer } from './tools/lsp.ts'
 import type {
   AgentEvent,
   BetaToolUnion,
@@ -123,7 +128,7 @@ export function toolDefinitions(specs: ToolSpec[], config: TackConfig): BetaTool
   return defs
 }
 
-const EXPLORE_TOOLS = new Set(['read', 'glob', 'grep', 'bash'])
+const EXPLORE_TOOLS = new Set(['read', 'glob', 'grep', 'bash', 'code'])
 const WORK_EXCLUDED = new Set(['delegate', 'ask_user', 'send_to_user', 'memory'])
 
 export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle> {
@@ -181,6 +186,21 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
   const procs = new ProcessManager({ root, scratchDir, remind: routeReminder })
   // interactive terminals need tmux; the tool is declared only when it's there (the set is frozen per session)
   const terms = TerminalManager.available() ? new TerminalManager({ root, sessionId, scratchDir }) : null
+  // language servers: the tool exists when one is installed, and is loaded up front only when
+  // this workspace has files for it (otherwise tool search finds it)
+  const servers = SERVERS.filter((s) => findServer(s))
+  const lsp = servers.length ? new LspManager() : null
+  const codeRelevant = servers.some((s) => sourceFiles(root, new Set(s.exts), 1).files.length > 0)
+  // chrome starts on the browser tool's first use; until then this costs nothing
+  const browser = new BrowserSession({
+    dataDir: config.dataDir,
+    root,
+    scratchDir,
+    chromePath: config.browserPath,
+    headless: config.browserHeadless,
+    trustedSites: config.trustedSites,
+    filter: config.pageFilterModel ? new PageFilter({ client, model: config.pageFilterModel }) : null,
+  })
 
   // ---- tools
   const mcp = opts.noMcp || Object.keys(config.mcpServers).length === 0 ? null : await connectMcp(config.mcpServers, { root })
@@ -191,6 +211,9 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
     ...fsTools().filter((t) => config.searchTools || (t.name !== 'glob' && t.name !== 'grep')),
     ...shellTools(procs),
     ...(terms ? [termTool(terms)] : []),
+    ...(lsp ? [{ ...codeTool(lsp), deferLoading: !codeRelevant }] : []),
+    { ...browserTool(browser), deferLoading: true },
+    ...(process.platform === 'darwin' ? [{ ...appTool(new AppSession({ root, dataDir: config.dataDir, scratchDir }), procs), deferLoading: true }] : []),
     todosTool(),
     askUserTool(),
     delegateTool(),
@@ -367,6 +390,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
   void sessionStartReady.then((id) => (sessionStart = id))
 
   const pendingContext: string[] = []
+  let lastText = ''
   const handle: RuntimeHandle = {
     config,
     sessionId,
@@ -397,12 +421,14 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
       const turn = agent.runTurn(content.length === 1 ? text : content)
       current = turn
       try {
-        await turn
+        const res = await turn
+        if (res.text.trim()) lastText = res.text
       } finally {
         if (current === turn) current = null
       }
     },
     interject: (text) => agent.interject(text),
+    lastAnswer: () => lastText,
     addContext(text: string) {
       if (agent.busy && agent.interject(text)) return 'next_step'
       pendingContext.push(text)
@@ -455,6 +481,8 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
         if (current) await Promise.race([current.catch(() => {}), new Promise((r) => setTimeout(r, 3000).unref())])
         await procs.shutdown().catch(() => {})
         await terms?.shutdown().catch(() => {})
+        await lsp?.shutdown().catch(() => {})
+        await browser.close().catch(() => {})
         await mcp?.close().catch(() => {})
         process.off('SIGTERM', onSignal)
         process.off('SIGHUP', onSignal)

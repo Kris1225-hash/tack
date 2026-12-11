@@ -27,6 +27,7 @@ import { fmtAgo, formatFileChanges, formatRestore, formatStats, homePath } from 
 import { formatApproval, formatDetails, formatQuestion, parseApprovalAnswer, parseAskAnswer } from './prompts.ts'
 import { Renderer, type RenderSink } from './render.ts'
 import { menuKey, shellContext, slashMenu } from './menu.ts'
+import { clipboardImage, codeBlocks, copyText } from './clipboard.ts'
 import type { SlashCommand } from './commands.ts'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { GLYPH, charWidth, makeTheme, stripAnsi, truncate, type Theme } from './theme.ts'
@@ -468,7 +469,8 @@ class Repl implements QuestionHost {
         enter: () => this.#screen.beforeCommit(),
         paste: (text) => this.#onPaste(text),
         ctrlD: () => this.#busy || this.#active !== null || this.#cont.length > 0,
-        key: (seq) => this.#menuKey(seq),
+        // ctrl+v pastes an image from the clipboard (text pastes come through the terminal's own paste)
+        key: (seq) => (seq === '\x16' ? (this.#pasteImage(), '') : this.#menuKey(seq)),
         after: () => this.#updateMenu(),
       })
       process.stdin.setEncoding('utf8')
@@ -717,6 +719,46 @@ class Repl implements QuestionHost {
     this.#screen.menu(m.lines)
   }
 
+  // ---------------------------------------------------------------- clipboard
+
+  #pasteImage(): void {
+    const got = clipboardImage(join(this.#rt.config.dataDir, 'pasted'))
+    if (got.startsWith('!')) {
+      this.#r.note(`${got.slice(1)} · ctrl+v pastes images (a screenshot with cmd-ctrl-shift-4, or a copied image)`)
+      return
+    }
+    this.#images.push(got)
+    this.#r.note(`📎 image #${this.#images.length} attached to your next message`)
+    this.#refreshPrompt()
+  }
+
+  #copy(arg: string): void {
+    const answer = this.#rt.lastAnswer()
+    if (!answer.trim()) {
+      this.#r.note('nothing to copy yet')
+      return
+    }
+    let text = answer
+    let what = 'the last answer'
+    if (arg.trim()) {
+      const n = Number(arg.trim())
+      const blocks = codeBlocks(answer)
+      if (!Number.isInteger(n) || n < 1) {
+        this.#r.note('/copy copies the last answer; /copy 2 copies its second code block')
+        return
+      }
+      if (n > blocks.length) {
+        this.#r.note(blocks.length ? `the last answer has ${blocks.length} code block${blocks.length === 1 ? '' : 's'}` : 'the last answer has no code blocks')
+        return
+      }
+      text = blocks[n - 1]
+      what = `code block ${n} of ${blocks.length}`
+    }
+    const failed = copyText(text)
+    if (failed) this.#r.print(this.#t.yellow(`couldn't copy: ${failed}`), 'notice')
+    else this.#r.note(`copied ${what} (${text.length.toLocaleString()} chars)`)
+  }
+
   // ---------------------------------------------------------------- `!` shell mode
 
   /** run a command in the user's shell; its output reaches the model with the next message */
@@ -916,6 +958,8 @@ class Repl implements QuestionHost {
       case 'help':
         r.print(helpLines(t))
         return
+      case 'copy':
+        return this.#copy(p.args)
       case 'effort':
         return this.#effort(p.args)
       case 'model':

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -498,7 +498,8 @@ describe('review a: resume and subagents', () => {
     const footer = String((ends[0] as { result: { content: string } }).result.content)
     const file = /transcript: (\S+\.jsonl)/.exec(footer)?.[1]
     assert.ok(file, footer)
-    const path = file.startsWith('/') ? file : join(b.cwd, file)
+    // the footer shortens paths: ~/ under home (TMPDIR can live there), relative inside the workspace
+    const path = file.startsWith('/') ? file : file.startsWith('~/') ? join(homedir(), file.slice(2)) : join(b.cwd, file)
     const sub = Transcript.load(path)
     const all = JSON.stringify(sub.messages)
     assert.match(all, /NEW TASK/)

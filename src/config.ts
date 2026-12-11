@@ -31,6 +31,9 @@ export const DEFAULTS: TackConfig = {
   searchTools: false,
   reviewerModel: 'claude-sonnet-5-5',
   reviewerEffort: 'medium',
+  trustedSites: ['localhost', '127.0.0.1', '::1', '*.localhost'],
+  pageFilterModel: 'claude-sonnet-5-5',
+  browserHeadless: true,
   speed: 'standard',
   trustedProjects: [],
   dataDir: dataDir(),
@@ -90,6 +93,8 @@ export function loadConfig(root: string, overrides: Partial<TackConfig> = {}, wa
     ...env,
     ...overrides,
     trustedProjects: user.trustedProjects ?? [],
+    // localhost always counts; the user's list adds to it. a project can't touch it (not in PROJECT_KEYS)
+    trustedSites: overrides.trustedSites ?? [...new Set([...DEFAULTS.trustedSites, ...(user.trustedSites ?? [])])],
     mcpServers: { ...(user.mcpServers ?? {}), ...(project.mcpServers ?? {}), ...(overrides.mcpServers ?? {}) },
     shellRules: {
       allow: [...(user.shellRules?.allow ?? []), ...(project.shellRules?.allow ?? [])],

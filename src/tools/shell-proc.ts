@@ -177,5 +177,6 @@ export function shellEnv(base: Record<string, string | undefined>): Record<strin
   const env: Record<string, string> = {}
   for (const [k, val] of Object.entries(base)) if (val !== undefined) env[k] = val
   for (const k of ['PWD', 'OLDPWD', 'SHLVL', '_', 'FORCE_COLOR', 'CLICOLOR_FORCE']) delete env[k]
-  return { ...env, NO_COLOR: '1', TERM: 'dumb', PAGER: 'cat', GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', TACK: '1' }
+  // man renders bold/underline as backspace overstrikes; col -bx turns that into plain text
+  return { ...env, NO_COLOR: '1', TERM: 'dumb', PAGER: 'cat', GIT_PAGER: 'cat', MANPAGER: 'col -bx', MANWIDTH: '100', GROFF_NO_SGR: '1', GIT_TERMINAL_PROMPT: '0', TACK: '1' }
 }

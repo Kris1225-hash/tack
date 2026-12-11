@@ -261,7 +261,8 @@ export class ProcessManager {
     if (lingering) trailer.push(`left background processes running (pgid ${proc.pid}; stopped when tack exits)`)
     const body = cap.finish()
     if (!body) return { content: `[no output · ${trailer.join(' · ')}]`, meta }
-    return { content: `${body}\n[${trailer.join(' · ')}]`, meta }
+    const hint = shellHint(input.command, body, code, cap.spillPath ? displayPath(this.root, cap.spillPath) : null)
+    return { content: `${body}\n[${trailer.join(' · ')}]${hint ? `\n${hint}` : ''}`, meta }
   }
 
   async #startBackground(input: BashInput, ctx: ToolContext, startDir: string, env: Record<string, string>, ready?: RegExp, notify?: RegExp): Promise<ToolResult> {
@@ -800,4 +801,25 @@ function noteShellReads(command: string, cwd: string, ctx: ToolContext): void {
       }
     }
   }
+}
+
+/** a usage error means the flags were guessed wrong; say where the truth is instead of letting
+ * the model guess again. and a cut-off man page says how to get at the rest */
+export function shellHint(command: string, body: string, code: number | null, spill: string | null): string | null {
+  const manPage = /(^|[;&|(]\s*)man\s+(-\S+\s+)*([\w.+-]+)/.exec(command)
+  if (manPage && spill) {
+    return `[man page cut short: grep the saved copy for what you need (grep -n -- '-x' ${spill}) or read it at an offset, rather than re-running man]`
+  }
+  if (code === 0 || code === null) return null
+  const tail = body.slice(-4000)
+  const m =
+    /^(?:usage|Usage|USAGE):\s+([\w.+/-]+)/m.exec(tail) ??
+    /^([\w.+-]+): (?:illegal|invalid|unknown|unrecognized|unrecognised) (?:option|flag|argument)/m.exec(tail) ??
+    /^([\w.+-]+): (?:option|flag) .*(?:requires an argument|not recognized|is unknown)/m.exec(tail) ??
+    /^error: (?:unexpected|unknown|unrecognized) (?:argument|option|flag)[\s\S]{0,200}?Usage: ([\w.+-]+)/m.exec(tail)
+  if (!m) return null
+  const prog = m[1].split('/').pop()!
+  const bsd = process.platform === 'darwin' && /^(sed|stat|date|find|xargs|grep|cp|ls|readlink|du|tar|base64|split|head|tail|sort|uniq|wc|cut|tr|touch|mktemp|seq)$/.test(prog)
+  if (bsd) return `[Next: check \`man ${prog}\` before retrying (BSD ${prog} has no --help). this is macOS: its ${prog} is the BSD version, whose flags differ from GNU (e.g. sed -i '', stat -f, date -v)]`
+  return `[Next: check the real flags with \`${prog} --help\` or \`man ${prog}\` before retrying]`
 }

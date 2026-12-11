@@ -417,3 +417,19 @@ describe('files seen through bash count as seen', () => {
     await pm.shutdown()
   })
 })
+
+describe('man pages and usage-error hints', async () => {
+  const { shellHint } = await import('../src/tools/shell.ts')
+  test('a usage error points at the real flags (BSD-aware on macOS)', () => {
+    const h = shellHint('stat -c %s f', 'stat: illegal option -- c\nusage: stat [-FLnq] [-f format]', 1, null)
+    if (process.platform === 'darwin') assert.match(h ?? '', /man stat.*BSD stat has no --help/)
+    else assert.match(h ?? '', /stat --help/)
+    assert.match(shellHint('cargo frob', "error: unrecognized subcommand 'frob'\n\nUsage: cargo [OPTIONS]", 1, null) ?? '', /cargo --help/)
+    assert.equal(shellHint('false', '', 1, null), null)
+    assert.equal(shellHint('ls', 'stat: illegal option', 0, null), null, 'success never gets a hint')
+  })
+  test('a cut-off man page says to grep the saved copy', () => {
+    assert.match(shellHint('man git-rebase', 'GIT-REBASE(1)…', 0, 'scratch/bash-1.log') ?? '', /grep -n -- '-x' scratch\/bash-1.log/)
+    assert.equal(shellHint('man ls', 'LS(1)…', 0, null), null, 'not cut: nothing to say')
+  })
+})

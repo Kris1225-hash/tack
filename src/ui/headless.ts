@@ -1,6 +1,7 @@
 // `tack -p`: one task, nobody at the keyboard.
 //  text mode: the main agent's answer streams to stdout; tool lines, notices and the
-//             final status line go to stderr (styled only when stderr is a tty)
+//             final status line go to stderr (styled only when stderr is a tty). with stdout
+//             piped, narration between tool calls is shown on stderr only when that's a tty
 //  json mode: every AgentEvent as one json line on stdout, then a final
 //             {"type":"result","text":…,"stopReason":…,"stats":…}
 // exit code 0 when the turn ended normally (end_turn), 1 otherwise.
@@ -151,9 +152,12 @@ function wireText(rt: RuntimeHandle, stdout: OutStream, stderr: OutStream): Arra
     if (outMid) writeOut('\n')
   }
 
-  // stdout is a pipe or file: don't stream there. narration (text before a tool call) is shown
-  // on stderr when the next tool starts; the answer is written once at the end by runHeadless
+  // stdout is a pipe or file: don't stream there. the answer is written once at the end by
+  // runHeadless. narration (text before a tool call) is for a person watching: it's shown on
+  // stderr when the next tool starts, but only when stderr is a terminal. a program capturing
+  // both streams gets tool lines and the status, not the model thinking out loud
   if (!stdout.isTTY) {
+    const narrate = !!stderr.isTTY
     let narration = ''
     const flush = () => {
       const said = narration.trim()
@@ -162,7 +166,7 @@ function wireText(rt: RuntimeHandle, stdout: OutStream, stderr: OutStream): Arra
     }
     const offPipe = rt.on((ev) => {
       if (ev.agentId === 'main' && ev.type === 'text') {
-        narration += ev.delta
+        if (narrate) narration += ev.delta
         return
       }
       if (ev.agentId === 'main' && (ev.type === 'tool_start' || ev.type === 'server_tool')) flush()
