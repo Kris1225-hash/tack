@@ -572,7 +572,8 @@ class Repl implements QuestionHost {
         formatApproval(req, t, this.#screen.columns),
         t.red('type it to run ') + t.accent(GLYPH.prompt + ' '),
         (line) => {
-          const a = parseConfirmAnswer(line, confirm)
+          const whole = (req.input as { command?: unknown })?.command
+          const a = parseConfirmAnswer(line, confirm, typeof whole === 'string' ? whole : undefined)
           if (a.kind === 'details') return { done: false, say: formatDetails(req.input, t) }
           if (a.kind === 'again') return { done: false, say: [t.yellow(a.message)] }
           if (a.decision.kind === 'deny' && a.decision.feedback === "the user's confirmation didn't match the command") this.#r.note("that didn't match the command, so it won't run")

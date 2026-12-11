@@ -4,7 +4,7 @@
 // the raw string, so `rm -r -f "$HOME"` and `/bin/rm --recursive --force ~/` read the same.
 import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { DISK_DEV, HARMLESS_DEV, ITEM, catastrophic, isFlag, max, positionals, privileged, resolveWord, v } from './shell-rules.ts'
+import { DISK_DEV, HARMLESS_DEV, ITEM, catastrophic as hard, isFlag, max, positionals, privileged, resolveWord, v } from './shell-rules.ts'
 import type { Call, Ctx, V } from './shell-rules.ts'
 import type { SimpleCommand, Word } from './shell-parse.ts'
 
@@ -77,6 +77,8 @@ const WRITES_LAST = new Set(['cp', 'mv', 'install', 'ddrescue', 'rsync', 'ditto'
 /** the hard-deny verdict for one simple command, or a plain read when it isn't on the list */
 export function hardDeny(c: Call, x: Ctx): V {
   const { name, args } = c
+  const written = c.words.map((w) => w.raw).join(' ')
+  const catastrophic = (reason: string) => hard(reason, written)
   const label = (rest: Word[]) => `${name} ${rest.map((w) => w.raw).join(' ')}`.trim()
 
   if (name === 'rm' || name === 'srm') {

@@ -223,7 +223,8 @@ describe('the hard-deny list', () => {
       const r = cls(c)
       assert.ok(r.catastrophic, `${c} → ${JSON.stringify(r)}`)
       assert.equal(r.effect, 'destructive')
-      assert.equal(r.confirm, c, 'the text to type back is the command itself')
+      // what to type back is the one dangerous command as written (inside a script, that line)
+      assert.ok(r.confirm && !r.confirm.includes('\n') && r.confirm.length <= Math.max(c.length, 40), JSON.stringify(r.confirm))
     })
   }
 
@@ -256,6 +257,16 @@ describe('the hard-deny list', () => {
       assert.ok(!r.catastrophic, `${c} → ${JSON.stringify(r)}`)
     })
   }
+
+  test('what to type back is the dangerous part, not the whole script', () => {
+    const script = "export PATH=/opt/node26/bin:$PATH; cat > /tmp/probe2.ts <<'EOF'\nimport { classifyCommand } from './x.ts'\nconsole.log(1)\nEOF\nnode /tmp/probe2.ts; rm -rf /tmp/ws /tmp/probe*.ts"
+    assert.equal(cls(script).confirm, 'rm -rf /tmp/ws /tmp/probe*.ts')
+    assert.equal(cls('sudo rm -rf /').confirm, 'rm -rf /')
+    assert.equal(cls('cd /tmp && bash -c "rm -rf ~"').confirm, 'rm -rf ~')
+    assert.equal(cls('make && echo x > /dev/sda').confirm, 'echo x > /dev/sda')
+    assert.equal(cls('D=/; rm -rf $D').confirm, 'rm -rf $D')
+    assert.equal(cls(':(){ :|:& };:').confirm, ':(){ :|:& };:')
+  })
 
   test('rm -rf on a path only known at runtime goes to a human (not hard-deny)', () => {
     const r = cls('rm -rf "$DIR"')
@@ -470,7 +481,7 @@ describe('the approval prompt for guarded calls', () => {
     const confirm = 'rm -rf /'
     const lines = formatApproval({ ...base, classification: { effect: 'destructive', catastrophic: 'x', confirm }, guard: { kind: 'catastrophic', reason: 'rm -rf / deletes /', confirm } } as ApprovalRequest, t).join('\n')
     assert.match(lines, /on the hard-deny list: rm -rf \/ deletes \//)
-    assert.match(lines, /type the command exactly: {2}rm -rf \//)
+    assert.match(lines, /type this part exactly:\n {4}rm -rf \//)
     assert.doesNotMatch(lines, /\[y\]/)
     assert.deepEqual(parseConfirmAnswer('rm  -rf /', confirm), { kind: 'decision', decision: { kind: 'allow', typed: 'rm  -rf /' } })
     assert.equal(parseConfirmAnswer('y', confirm).kind, 'again')
@@ -479,6 +490,8 @@ describe('the approval prompt for guarded calls', () => {
     assert.deepEqual(parseConfirmAnswer('n', confirm), { kind: 'decision', decision: { kind: 'deny' } })
     assert.deepEqual(parseConfirmAnswer('no, use trash', confirm), { kind: 'decision', decision: { kind: 'deny', feedback: 'use trash' } })
     assert.deepEqual(parseConfirmAnswer('rm -rf /tmp', confirm), { kind: 'decision', decision: { kind: 'deny', feedback: "the user's confirmation didn't match the command" } })
+    // pasting the whole command works too
+    assert.equal(parseConfirmAnswer('cd x && rm -rf /', confirm, 'cd x && rm -rf /').kind, 'decision')
   })
 })
 

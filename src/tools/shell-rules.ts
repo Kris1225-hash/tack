@@ -14,6 +14,8 @@ export interface V {
   privileged?: string
   /** on the hard-deny list (rm -rf /, dd to a disk, mkfs…): a human has to type the command back */
   catastrophic?: string
+  /** the part to type back: the one simple command that's on the list, as written */
+  confirm?: string
 }
 
 /** classification state for one command chain */
@@ -70,14 +72,17 @@ export function notable(r: V): boolean {
 }
 
 /** a verdict on the hard-deny list: the human has to type the command back */
-export function catastrophic(reason: string): V {
-  return { effect: 'destructive', reason, paths: [], catastrophic: reason }
+export function catastrophic(reason: string, confirm?: string): V {
+  return { effect: 'destructive', reason, paths: [], catastrophic: reason, ...(confirm ? { confirm } : {}) }
 }
 
 /** copy the guard flags of `from` onto `to` (rules that rebuild a verdict from a nested one) */
 export function carry(to: V, from: V | null | undefined): V {
   if (!from?.privileged && !from?.catastrophic) return to
-  return { ...to, privileged: to.privileged ?? from.privileged, catastrophic: to.catastrophic ?? from.catastrophic }
+  const out: V = { ...to, privileged: to.privileged ?? from.privileged, catastrophic: to.catastrophic ?? from.catastrophic }
+  const confirm = to.catastrophic ? to.confirm : from.confirm
+  if (confirm) out.confirm = confirm
+  return out
 }
 
 /** the stronger of two verdicts (the first wins ties); paths are merged, and the guard flags are never lost */
@@ -88,6 +93,8 @@ export function max(a: V, b: V): V {
   const c = a.catastrophic ?? b.catastrophic
   if (p) out.privileged = p
   if (c) out.catastrophic = c
+  const confirm = a.catastrophic ? a.confirm : b.confirm
+  if (c && confirm) out.confirm = confirm
   return out
 }
 

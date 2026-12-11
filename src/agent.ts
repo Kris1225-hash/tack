@@ -733,7 +733,8 @@ export class Agent {
     if (decision.kind === 'allow' || decision.kind === 'allow_session') {
       if (kind === 'catastrophic') {
         const typed = decision.kind === 'allow' ? decision.typed : undefined
-        if (typed === undefined || !sameCommand(typed, cls.confirm ?? '')) {
+        const whole = (p.input as { command?: unknown })?.command
+        if (typed === undefined || !(sameCommand(typed, cls.confirm ?? '') || (typeof whole === 'string' && sameCommand(typed, whole)))) {
           this.#audit(spec, p.input, cls, { human: typed === undefined ? 'approved without typing the command' : 'typed something else', reviewer: said, outcome: 'denied', by: 'confirmation' })
           this.#denials.push(`${summary} (hard-deny list; not confirmed by the user)`)
           return { isError: true, content: `not run: this ${spec.name} call is on tack's hard-deny list (${reason}) and the user didn't confirm it by typing it back. don't retry it another way.` }

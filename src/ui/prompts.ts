@@ -75,7 +75,9 @@ export function formatApproval(req: ApprovalRequest, t: Theme, width = 100): str
   }
   if (req.reviewerNote) out.push('  ' + t.yellow(req.reviewerNote))
   if (req.guard?.kind === 'catastrophic') {
-    out.push(`  to run it anyway, type the command exactly:  ${t.bold(truncate((req.guard.confirm ?? '').replace(/\s*\n\s*/g, ' ⏎ '), width - 50))}`)
+    // the dangerous part only, never cut short: it has to be readable to be typed
+    out.push('  to run it anyway, type this part exactly:')
+    for (const l of (req.guard.confirm ?? '').split('\n')) out.push('    ' + t.bold(l))
     out.push(`  ${t.accent('[n]')} deny ${t.dim('(you can type a reason)')}  ${t.accent('[d]')} details`)
     return out
   }
@@ -93,14 +95,15 @@ export function formatApproval(req: ApprovalRequest, t: Theme, width = 100): str
  * reason) denies; a bare yes isn't enough, so it asks again; anything else is a mismatch, a no
  */
 export type ConfirmAnswer = { kind: 'decision'; decision: ApprovalDecision } | { kind: 'details' } | { kind: 'again'; message: string }
-export function parseConfirmAnswer(input: string, confirm: string): ConfirmAnswer {
+export function parseConfirmAnswer(input: string, confirm: string, whole?: string): ConfirmAnswer {
   const s = input.trim()
   const norm = (x: string) => x.replace(/\s+/g, ' ').trim()
-  if (!s) return { kind: 'again', message: 'type the command exactly to run it, or n to deny' }
-  if (norm(s) === norm(confirm)) return { kind: 'decision', decision: { kind: 'allow', typed: s } }
+  if (!s) return { kind: 'again', message: 'type the part shown to run it, or n to deny' }
+  // the dangerous part, or (if someone pastes it) the whole command
+  if (norm(s) === norm(confirm) || (whole !== undefined && norm(s) === norm(whole))) return { kind: 'decision', decision: { kind: 'allow', typed: s } }
   const lower = s.toLowerCase().replace(/[.!]+$/, '')
   if (DETAILS.has(lower)) return { kind: 'details' }
-  if (YES.has(lower) || SESSION.has(lower)) return { kind: 'again', message: "a yes isn't enough for this one: type the command itself to run it, or n to deny" }
+  if (YES.has(lower) || SESSION.has(lower)) return { kind: 'again', message: "a yes isn't enough for this one: type the part shown to run it, or n to deny" }
   const m = /^(?:n|no|nope|nah|deny)\b[\s,:;.!-]*([\s\S]*)$/i.exec(s)
   if (m) return { kind: 'decision', decision: m[1].trim() ? { kind: 'deny', feedback: m[1].trim() } : { kind: 'deny' } }
   return { kind: 'decision', decision: { kind: 'deny', feedback: "the user's confirmation didn't match the command" } }

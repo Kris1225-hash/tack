@@ -159,7 +159,7 @@ export function classifyCommand(command: string, opts: { root: string; cwd: stri
     ...(paths.length ? { paths } : {}),
     // only a human can approve these; the hard-deny ones have to be typed back
     ...(r.privileged ? { privileged: r.privileged } : {}),
-    ...(r.catastrophic ? { catastrophic: r.catastrophic, confirm: command } : {}),
+    ...(r.catastrophic ? { catastrophic: r.catastrophic, confirm: r.confirm ?? command.trim() } : {}),
   }
 }
 
@@ -177,7 +177,7 @@ interface Base {
 function classifyString(src: string, base: Base): V {
   if (base.depth > MAX_DEPTH) return privileged('process', 'commands nested too deeply to check')
   const parsed = parseShell(src)
-  if (forkBomb(parsed.commands)) return catastrophic('a fork bomb: it starts copies of itself until the machine stops responding')
+  if (forkBomb(parsed.commands)) return catastrophic('a fork bomb: it starts copies of itself until the machine stops responding', src.trim())
   const vars = base.vars ?? new Map<string, string | null>()
   const downloaded = base.downloaded ?? new Set<string>()
   const aliases = base.aliases ?? new Map<string, string>()
@@ -212,7 +212,10 @@ function simple(cmd: SimpleCommand, prev: SimpleCommand[], x: Ctx): V {
   for (const r of cmd.redirects) {
     if (r.target && (r.op === '<' || r.op === '<>')) out = max(out, readsCredentials(r.target, x))
     if (!r.target || !/^(>|>>|>\||&>|&>>|<>|>&)$/.test(r.op)) continue
-    out = max(out, touch(r.target, x, 'write', `${r.op} ${r.target.raw}`))
+    const w = touch(r.target, x, 'write', `${r.op} ${r.target.raw}`)
+    // `echo x > /dev/sda`: what to type back is this command, redirect included
+    if (w.catastrophic && !w.confirm) w.confirm = [...cmd.words.map((x) => x.raw), r.op, r.target.raw].join(' ')
+    out = max(out, w)
   }
   let words = cmd.words
   const assigned: Word[] = []
@@ -713,7 +716,7 @@ export function classifyCode(code: string, opts: { root: string; cwd: string }):
     reason: r.catastrophic ?? r.reason,
     ...(r.paths.length ? { paths: [...new Set(r.paths)] } : {}),
     ...(r.privileged ? { privileged: r.privileged } : {}),
-    ...(r.catastrophic ? { catastrophic: r.catastrophic, confirm: code } : {}),
+    ...(r.catastrophic ? { catastrophic: r.catastrophic, confirm: r.confirm ?? code.trim() } : {}),
   }
 }
 
