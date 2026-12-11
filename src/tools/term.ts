@@ -129,6 +129,8 @@ interface Term {
   lineUnknown: boolean
   started: number
   lastScreen: string
+  /** a root shell may be open in it (started with sudo/su, or a privileged line was sent) */
+  root: boolean
 }
 
 export interface Screen {
@@ -311,7 +313,7 @@ export class TerminalManager {
     const { shell, cls } = this.classifyStart(command, cwd)
     await this.#tmux(['new-session', '-d', '-s', id, '-x', String(cols), '-y', String(rows), '-c', cwd, '-e', 'TACK_TERM=1', command])
     this.#started = true
-    const t: Term = { id, command, cwd, cols, rows, shell, effect: cls.effect, line: '', lineUnknown: false, started: Date.now(), lastScreen: '' }
+    const t: Term = { id, command, cwd, cols, rows, shell, effect: cls.effect, line: '', lineUnknown: false, started: Date.now(), lastScreen: '', root: !!cls.privileged }
     this.#terms.set(id, t)
     return t
   }
@@ -565,7 +567,17 @@ Programs keep running between calls, and the final screen and exit status stay r
     },
 
     async classify(i, ctx): Promise<Classification> {
-      const c = await classifyTerm(i, ctx)
+      let c = await classifyTerm(i, ctx)
+      if (i.action === 'send') {
+        const t = tm.get(i.id ?? (tm.ids().length === 1 ? tm.ids()[0] : ''))
+        // once a root shell is open in a terminal (started with sudo, or `sudo -s` typed into it),
+        // everything that runs there runs as root: each line is the human's call
+        // any line submitted there (even `ls`) runs as root; typing without enter doesn't run anything
+        const keys = (i.keys ?? []).map((k) => tmuxKey(k) ?? k)
+        const submits = t ? replayLine({ line: t.line, unknown: t.lineUnknown }, i.text ?? '', keys).submitted.length > 0 : false
+        if (t?.root && submits) c = { ...c, privileged: c.privileged ?? `runs in terminal ${t.id}, where a root shell (sudo/su) may be open` }
+        if (t && c.privileged) t.root = true
+      }
       // keystrokes change what any other call would see (a snapshot of the same screen), so a
       // send never runs alongside anything, whatever its permission class
       return i.action === 'send' || i.action === 'resize' ? { ...c, exclusive: true } : c

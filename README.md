@@ -38,11 +38,19 @@ every tool call is classified by what it can do, not by which tool it is:
 | `local` | edits, builds, tests, `git commit`, `rm` inside the workspace | runs, after a snapshot |
 | `process` | global installs, `kill`, `launchctl`, writing outside the workspace | asks |
 | `outward` | `git push`, `gh pr create`, `npm publish`, `curl -X POST`, ssh, deploys | asks |
-| `destructive` | `sudo`, `rm -rf ~/x`, force-push, `dd`, `mkfs` | always asks (except `yolo`) |
+| `destructive` | `rm -rf ~/x`, force-push, `git clean -fdx` | always asks (except `yolo`) |
 
 `local` can run freely because tack snapshots the **whole working tree** into a shadow git repo before anything with effects runs. that includes changes made through the shell, which many harnesses miss. your real repo, index and refs are never touched. `/undo` rolls back the last turn, `/rewind` jumps to any checkpoint, and every restore is itself undoable.
 
 modes: `plan` (read-only) · `ask` · `auto` (default) · `review` · `trusted` (+process) · `yolo` (nothing asks, for sandboxes). deny rules from config apply in every mode, yolo included, and a broad allow rule never auto-approves something destructive.
+
+**root and the hard-deny list: always a human.** two kinds of command skip every mode (yolo included), every allow rule, every "allow for this session" and the reviewer:
+
+- **root**: `sudo` (`-s`, `-i`, `/usr/bin/sudo`, `\sudo`), `su`, `doas`, `pkexec`, `run0`, `sudoedit`, osascript `with administrator privileges`, however they're nested: in a pipe, `bash -c`, `sh -c`, `eval`, `$(…)`, `xargs`, `find -exec`, an alias or variable defined earlier in the command, inline python/node, a shell script on disk, or `ssh` to another box. a terminal where a root shell was opened stays root: every line run there asks. commands tack **can't parse or see** count the same: an unterminated quote, a command name built at runtime, `curl … | sh`, a script that doesn't exist yet. you're asked every time (`y` allows that one call; there's no "always"). in review mode the reviewer still looks, but its verdict is only a note on your prompt
+- **hard-deny**: `rm -rf` (any spelling: `-fr`, `-r -f`, `--recursive --force`) on `/`, `~`, `$HOME`, `/home`, `/root`, `/etc`, `/usr`, `/var`, `/boot` (and other system roots), or on any path with `*` or `?`; `dd of=/dev/…`; `mkfs`, `wipefs -a`, `fdisk`, `parted`, `sgdisk`, `diskutil erase…`; `chmod`/`chown -R` on `/` or `~`; writes straight to `/dev/sd*`, `/dev/nvme*`, `/dev/vd*`, `/dev/disk*`; fork bombs. these run only if you **type the command back** at the prompt. a yes isn't enough
+- headless, both are denied. deny rules and plan mode still block them outright
+- all of this works on the parsed command (quotes removed, `$HOME`/`~`/literal variables resolved, `&&`/`;`/`|` chains and nested shells walked), not on the raw string, so `echo "sudo rm -rf /"` and `grep sudo notes.md` are fine
+- every attempt (what it was, the reviewer's view if any, your answer, whether it ran) is appended to `~/.local/share/tack/audit.jsonl` and to the session file
 
 ### the reviewer: don't want to answer prompts? let sonnet do it
 
@@ -51,6 +59,7 @@ modes: `plan` (read-only) · `ask` · `auto` (default) · `review` · `trusted` 
 - an **allow** runs the call. a **deny** blocks it, and the reviewer's reason goes back to the agent ("force-pushing rewrites published history and wasn't part of the request; fix the test locally and leave pushing to the user")
 - you can also hand over a single prompt: answer **`r`** to let the reviewer decide this one, or **`R`** to let it decide from now on
 - every verdict shows up inline (`✓ sonnet-5-5 approved …` / `✗ … blocked` + reason) and is logged in the session file
+- it can't approve root or hard-deny commands: those always come to you (above), with its verdict shown as a note
 - safety valves: a reviewer that can't decide (refusal, bad output, api error) never approves; it falls back to asking you, or denies when headless. after 3 denials in a row or 20 in total, tack stops letting the agent grind against the reviewer and asks you directly. your deny rules still beat everything
 - each review costs about $0.001 to $0.005 and takes 1 to 3 seconds. the reviewer prompt is cached for an hour
 
@@ -194,7 +203,7 @@ src/
   policy.ts       effect × mode × rules -> allow / ask / deny
   reviewer.ts     the reviewer model (sonnet 5.5): schema-enforced allow/deny + reason
   models.ts       model discovery + fast-mode probing, cached per credential
-  shellclass.ts   classifies shell commands by effect
+  shellclass.ts   classifies shell commands by effect (+ tools/shell-guard.ts: root and the hard-deny list)
   mcp.ts          stdio mcp client -> deferred tools
   tools/          fs (read/edit/write), shell (bash/job), term (tmux ptys), code + lsp (language servers),
                   browser + chrome + page-filter (cdp, the injection filter), app + ax-helper.swift (xcode, simulators,

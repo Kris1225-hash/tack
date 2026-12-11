@@ -10,7 +10,19 @@
 //     rewriting the top-level config, so the prompt cache survives them
 import Anthropic from '@anthropic-ai/sdk'
 import type { BetaMessageStream } from '@anthropic-ai/sdk/lib/BetaMessageStream'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import type { Classification as GuardCls } from './types.ts'
+
+/** 'catastrophic' (hard-deny list), 'privileged' (root / unparseable) or null */
+export function guardKind(cls: GuardCls): 'catastrophic' | 'privileged' | null {
+  return cls.catastrophic ? 'catastrophic' : cls.privileged ? 'privileged' : null
+}
+
+/** the confirmation must be the command itself; runs of whitespace and the ends don't count */
+export function sameCommand(a: string, b: string): boolean {
+  const n = (s: string) => s.replace(/\s+/g, ' ').trim()
+  return n(a) === n(b) && n(b) !== ''
+}
 import { join } from 'node:path'
 import { buildRequest, caps, contextTokens, costOf } from './api.ts'
 import type { Transcript } from './transcript.ts'
@@ -522,9 +534,10 @@ export class Agent {
             // worse than it was judged for, so effectful calls are judged again right before running
             if (cls.effect !== 'read' && effectRan) {
               const again = await Promise.resolve(spec.classify(p.input, this.#ctx(p.block.id))).catch(() => cls)
-              if (RANK[again.effect] > RANK[cls.effect]) {
+              if (RANK[again.effect] > RANK[cls.effect] || (guardKind(again) && !guardKind(cls)) || (again.catastrophic && !cls.catastrophic)) {
                 cls = again
                 const d = this.#decide(spec.name, p.input, cls)
+                if (guardKind(cls) && d.verdict !== 'deny') d.verdict = 'ask'
                 if (d.verdict === 'deny') {
                   result = { isError: true, content: `blocked: ${d.reason || cls.reason || spec.name}. (an earlier call in this batch changed what this one would do.) don't work around it.` }
                   this.#emit({ type: 'tool_end', agentId: this.id, id: p.block.id, name: spec.name, result, ms: Date.now() - t0 })
@@ -599,7 +612,11 @@ export class Agent {
     }
     const mode = this.#d.config.permissionMode
     const decision = this.#decide(spec.name, input, cls)
-    const verdict = decision.verdict
+    let verdict = decision.verdict
+    // root and hard-deny calls: no mode, allow rule, session approval or reviewer gets them
+    // through. a deny (plan mode, a deny rule) still wins
+    if (guardKind(cls) && verdict !== 'deny') verdict = 'ask'
+    if (guardKind(cls) && verdict === 'deny') this.#audit(spec, input, cls, { human: null, reviewer: null, outcome: 'blocked', by: mode === 'plan' ? 'plan mode' : `a deny rule${decision.reason ? ` (${decision.reason})` : ''}` })
     if (verdict === 'deny') {
       return {
         block,
@@ -630,6 +647,7 @@ export class Agent {
    * model decides; otherwise the human. returns null to proceed, or the result to send back
    */
   async #authorize(p: Prepared, spec: ToolSpec, cls: Classification): Promise<ToolResult | null> {
+    if (guardKind(cls)) return this.#authorizeGuarded(p, spec, cls)
     const ui = this.#d.ui
     const reviewer = this.#d.reviewer
     const summary = this.#summary(p)
@@ -677,6 +695,95 @@ export class Agent {
       }
       const r = await reviewed()
       if (r !== 'undecided') return r
+    }
+  }
+
+  /**
+   * root (sudo & co, or a command tack couldn't check) and hard-deny calls. only the human
+   * decides: in review mode the reviewer still looks, but its verdict is a note on the prompt,
+   * never the answer. a hard-deny call runs only when the human types the command back.
+   * headless, nobody can approve them. every attempt goes to the audit log
+   */
+  async #authorizeGuarded(p: Prepared, spec: ToolSpec, cls: Classification): Promise<ToolResult | null> {
+    const ui = this.#d.ui
+    const reviewer = this.#d.reviewer
+    const summary = this.#summary(p)
+    const kind = guardKind(cls)!
+    const reason = (kind === 'catastrophic' ? cls.catastrophic : cls.privileged) ?? cls.reason ?? spec.name
+    const what = kind === 'catastrophic' ? "is on tack's hard-deny list" : 'runs as root (or couldn\'t be checked)'
+    let said: { decision: string; risk: string; reason: string; model: string } | null = null
+    let note: string | undefined
+    if (reviewer && this.#d.config.permissionMode === 'review') {
+      const v = await reviewer.review(
+        { tool: spec.name, input: p.input, summary, classification: cls, userIntent: this.#recentUserIntent(), agentNote: this.#recentAgentNote(), root: this.#d.root, priorDenials: this.#denials },
+        this.#abort?.signal,
+      )
+      this.totals.costUsd += v.costUsd
+      said = { decision: v.decision, risk: v.risk, reason: v.reason, model: v.model }
+      this.transcript.log({ type: 'review', tool: spec.name, summary, advisory: true, ...v })
+      const would = v.decision === 'allow' ? 'would allow it' : v.decision === 'deny' ? 'would deny it' : "couldn't decide"
+      note = `reviewer (${v.model}, advisory only) ${would}: ${v.reason}`
+      this.#notice('info', `this one ${what}, so you decide; the reviewer's view is only a note.`)
+    }
+    if (!ui.interactive) {
+      this.#audit(spec, p.input, cls, { human: null, reviewer: said, outcome: 'denied', by: 'nobody at the keyboard (headless)' })
+      return { isError: true, content: `not run: this ${spec.name} call ${what} (${reason}), and only a person at the keyboard can approve that. nobody is here, so say what you needed and why instead.` }
+    }
+    const decision = await ui.approve({ tool: spec.name, summary, classification: cls, input: p.input, agentId: this.id, reviewerAvailable: false, reviewerNote: note, guard: { kind, reason, ...(cls.confirm ? { confirm: cls.confirm } : {}) } })
+    if (decision.kind === 'allow' || decision.kind === 'allow_session') {
+      if (kind === 'catastrophic') {
+        const typed = decision.kind === 'allow' ? decision.typed : undefined
+        if (typed === undefined || !sameCommand(typed, cls.confirm ?? '')) {
+          this.#audit(spec, p.input, cls, { human: typed === undefined ? 'approved without typing the command' : 'typed something else', reviewer: said, outcome: 'denied', by: 'confirmation' })
+          this.#denials.push(`${summary} (hard-deny list; not confirmed by the user)`)
+          return { isError: true, content: `not run: this ${spec.name} call is on tack's hard-deny list (${reason}) and the user didn't confirm it by typing it back. don't retry it another way.` }
+        }
+        this.#audit(spec, p.input, cls, { human: 'typed the command back', reviewer: said, outcome: 'ran' })
+        return null
+      }
+      this.#audit(spec, p.input, cls, { human: 'approved', reviewer: said, outcome: 'ran' })
+      return null
+    }
+    if (decision.kind === 'deny') {
+      this.#audit(spec, p.input, cls, { human: `denied${decision.feedback ? `: ${decision.feedback}` : ''}`, reviewer: said, outcome: 'denied' })
+      this.#denials.push(`${summary} (declined by the user${decision.feedback ? `: ${decision.feedback}` : ''})`)
+      return { isError: true, content: `the user declined this ${spec.name} call.${decision.feedback ? ` their note: ${decision.feedback}` : ''} don't retry it another way; adjust the approach or ask.` }
+    }
+    this.#audit(spec, p.input, cls, { human: 'no decision', reviewer: said, outcome: 'denied' })
+    return { isError: true, content: `not run: no decision was made on this ${spec.name} call.` }
+  }
+
+  /** one line per root / hard-deny attempt: in the session transcript, and in dataDir/audit.jsonl across sessions */
+  #audit(spec: ToolSpec, input: unknown, cls: Classification, r: { human: string | null; reviewer: { decision: string; risk: string; reason: string; model: string } | null; outcome: 'ran' | 'denied' | 'blocked'; by?: string }): void {
+    const kind = guardKind(cls)
+    const cmd = (input as { command?: unknown })?.command
+    const rec = {
+      type: 'guard' as const,
+      kind,
+      tool: spec.name,
+      command: typeof cmd === 'string' ? cmd : cls.confirm ?? this.#summaryOf(spec, input),
+      reason: kind === 'catastrophic' ? cls.catastrophic : cls.privileged,
+      mode: this.#d.config.permissionMode,
+      reviewer: r.reviewer,
+      human: r.human,
+      outcome: r.outcome,
+      ...(r.by ? { by: r.by } : {}),
+    }
+    this.transcript.log(rec)
+    try {
+      const dir = this.#d.config.dataDir
+      mkdirSync(dir, { recursive: true })
+      appendFileSync(join(dir, 'audit.jsonl'), JSON.stringify({ at: new Date().toISOString(), session: this.#d.sessionId, agent: this.id, root: this.#d.root, ...rec }) + '\n')
+    } catch (e) {
+      this.#notice('warn', `couldn't write the audit log: ${(e as Error).message}`)
+    }
+  }
+
+  #summaryOf(spec: ToolSpec, input: unknown): string {
+    try {
+      return spec.summarize?.(input) ?? spec.name
+    } catch {
+      return spec.name
     }
   }
 

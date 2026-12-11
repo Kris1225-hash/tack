@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { isInside } from './paths.ts'
 import type { Word } from './shell-parse.ts'
-import { bySub, hasFlag, lower, max, optValue, positionals, render, resolveWord, touch, v, word } from './shell-rules.ts'
+import { bySub, carry, hasFlag, notable, lower, max, optValue, positionals, render, resolveWord, touch, v, word } from './shell-rules.ts'
 import type { Call, Ctx, Rule, V } from './shell-rules.ts'
 
 // ---------------------------------------------------------------- git
@@ -258,7 +258,7 @@ function packageScript(c: Call, x: Ctx, name: string): V | null {
   for (const part of [scripts?.[`pre${name}`], body, scripts?.[`post${name}`]]) {
     if (typeof part !== 'string' || !part.trim()) continue
     const r = x.recurse(part)
-    if (r.effect !== 'read' && r.effect !== 'local') out = max(out, { ...r, reason: `${c.name} ${name} runs \`${part.length > 60 ? part.slice(0, 57) + '…' : part}\`: ${r.reason ?? r.effect}` })
+    if (notable(r)) out = max(out, { ...r, reason: `${c.name} ${name} runs \`${part.length > 60 ? part.slice(0, 57) + '…' : part}\`: ${r.reason ?? r.effect}` })
   }
   return out
 }
@@ -522,8 +522,9 @@ export const ssh: Rule = (c, x) => {
   // the remote command is judged like a local one: `ssh prod 'rm -rf /srv'` is destructive, not just outward,
   // so a session approval for `ssh prod uptime` can't carry it
   const remote = (c.name === 'ssh' || c.name === 'autossh') && pos.length > 1 ? x.recurse(pos.slice(1).map((w) => w.text).join(' ')) : null
-  if (remote?.effect === 'destructive') return v('destructive', `${c.name} ${host}: ${remote.reason ?? 'the remote command looks destructive'}`)
-  return v('outward', `${c.name} runs commands on ${host}`)
+  // sudo or a hard-deny command on the other box counts the same as here
+  if (remote?.effect === 'destructive') return carry(v('destructive', `${c.name} ${host}: ${remote.reason ?? 'the remote command looks destructive'}`), remote)
+  return carry(v('outward', `${c.name} runs commands on ${host}`), remote)
 }
 
 /** scp / rsync: outward when the destination is remote; a pull from a remote only writes locally */

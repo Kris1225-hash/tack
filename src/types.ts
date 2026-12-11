@@ -62,6 +62,15 @@ export interface Classification {
    * what a parallel call would observe: keystrokes vs a snapshot of the same terminal)
    */
   exclusive?: boolean
+  /**
+   * runs as root (sudo, su, doas, pkexec…) or couldn't be checked: whatever the mode, rules
+   * or reviewer say, only a human at the keyboard can approve it
+   */
+  privileged?: string
+  /** on the hard-deny list (rm -rf /, dd to a disk, mkfs, a fork bomb…): the human has to type `confirm` back */
+  catastrophic?: string
+  /** the exact text the human must type to approve a catastrophic call */
+  confirm?: string
 }
 
 export type PermissionMode =
@@ -91,6 +100,11 @@ export interface ApprovalRequest {
   reviewerAvailable?: boolean
   /** set when the reviewer already looked and couldn't decide, or the human was brought back in */
   reviewerNote?: string
+  /**
+   * sudo-like or hard-deny calls: no session approvals, no reviewer. for 'catastrophic' the
+   * answer has to be the command typed back (ApprovalDecision allow.typed)
+   */
+  guard?: { kind: 'privileged' | 'catastrophic'; reason: string; confirm?: string }
 }
 
 /** decides allow/ask/deny for one classified call (src/policy.ts) */
@@ -103,7 +117,8 @@ export interface Policy {
 }
 
 export type ApprovalDecision =
-  | { kind: 'allow' }
+  /** typed: what the human typed to confirm a hard-deny call */
+  | { kind: 'allow'; typed?: string }
   /** allow and remember for this session (matching by tool + a rule key the policy picks) */
   | { kind: 'allow_session' }
   | { kind: 'deny'; feedback?: string }

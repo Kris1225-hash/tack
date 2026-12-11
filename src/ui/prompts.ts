@@ -25,9 +25,11 @@ const REVIEW_SESSION = new Set(['rr', 'review all', 'review session', 'reviewer 
  * y = allow, a = allow for this session, n = deny, d = details. "n <reason>" (or any other
  * text) denies and passes the words to the model as feedback. empty asks again.
  */
-export function parseApprovalAnswer(input: string, opts: { review?: boolean } = {}): ApprovalAnswer {
+export function parseApprovalAnswer(input: string, opts: { review?: boolean; session?: boolean } = {}): ApprovalAnswer {
   const s = input.trim()
   if (!s) return { kind: 'again' }
+  // root commands get no "for this session": each one is its own yes
+  if (opts.session === false && SESSION.has(s.toLowerCase())) return { kind: 'again' }
   // R (capital) = the reviewer decides from now on; r = just this one
   if (opts.review && (s === 'R' || REVIEW_SESSION.has(s.toLowerCase()))) return { kind: 'decision', decision: { kind: 'review_session' } }
   const lower = s.toLowerCase().replace(/[.!]+$/, '')
@@ -67,10 +69,41 @@ export function formatApproval(req: ApprovalRequest, t: Theme, width = 100): str
     const shown = cls.paths.slice(0, 3).map(homePath).join(', ')
     out.push('  ' + t.dim(`touches ${shown}${cls.paths.length > 3 ? ` +${cls.paths.length - 3} more` : ''}`))
   }
+  if (req.guard) {
+    out.push('  ' + t.red(req.guard.kind === 'catastrophic' ? `on the hard-deny list: ${req.guard.reason}` : `runs as root, or couldn't be checked: ${req.guard.reason}`))
+    out.push('  ' + t.dim(req.guard.kind === 'catastrophic' ? 'no mode, rule or reviewer can approve this.' : 'only you can approve this, every time; no mode, rule or reviewer can.'))
+  }
   if (req.reviewerNote) out.push('  ' + t.yellow(req.reviewerNote))
+  if (req.guard?.kind === 'catastrophic') {
+    out.push(`  to run it anyway, type the command exactly:  ${t.bold(truncate((req.guard.confirm ?? '').replace(/\s*\n\s*/g, ' ⏎ '), width - 50))}`)
+    out.push(`  ${t.accent('[n]')} deny ${t.dim('(you can type a reason)')}  ${t.accent('[d]')} details`)
+    return out
+  }
+  if (req.guard) {
+    out.push(`  ${t.accent('[y]')} allow once  ${t.accent('[n]')} deny ${t.dim('(you can type a reason)')}  ${t.accent('[d]')} details`)
+    return out
+  }
   out.push(`  ${t.accent('[y]')} allow  ${t.accent('[a]')} allow for this session  ${t.accent('[n]')} deny ${t.dim('(you can type a reason)')}  ${t.accent('[d]')} details`)
   if (req.reviewerAvailable) out.push(`  ${t.accent('[r]')} let the reviewer decide  ${t.accent('[R]')} let it decide from now on`)
   return out
+}
+
+/**
+ * the answer to a hard-deny prompt: the command typed back runs it; n (with or without a
+ * reason) denies; a bare yes isn't enough, so it asks again; anything else is a mismatch, a no
+ */
+export type ConfirmAnswer = { kind: 'decision'; decision: ApprovalDecision } | { kind: 'details' } | { kind: 'again'; message: string }
+export function parseConfirmAnswer(input: string, confirm: string): ConfirmAnswer {
+  const s = input.trim()
+  const norm = (x: string) => x.replace(/\s+/g, ' ').trim()
+  if (!s) return { kind: 'again', message: 'type the command exactly to run it, or n to deny' }
+  if (norm(s) === norm(confirm)) return { kind: 'decision', decision: { kind: 'allow', typed: s } }
+  const lower = s.toLowerCase().replace(/[.!]+$/, '')
+  if (DETAILS.has(lower)) return { kind: 'details' }
+  if (YES.has(lower) || SESSION.has(lower)) return { kind: 'again', message: "a yes isn't enough for this one: type the command itself to run it, or n to deny" }
+  const m = /^(?:n|no|nope|nah|deny)\b[\s,:;.!-]*([\s\S]*)$/i.exec(s)
+  if (m) return { kind: 'decision', decision: m[1].trim() ? { kind: 'deny', feedback: m[1].trim() } : { kind: 'deny' } }
+  return { kind: 'decision', decision: { kind: 'deny', feedback: "the user's confirmation didn't match the command" } }
 }
 
 /** the full input, for [d] */

@@ -10,6 +10,10 @@ export interface V {
   effect: Effect
   reason?: string
   paths: string[]
+  /** runs as root (sudo, su, doas, pkexec…) or can't be checked: only a human may approve it */
+  privileged?: string
+  /** on the hard-deny list (rm -rf /, dd to a disk, mkfs…): a human has to type the command back */
+  catastrophic?: string
 }
 
 /** classification state for one command chain */
@@ -28,6 +32,8 @@ export interface Ctx {
   downloaded: Set<string>
   /** the session's scratch dir: the agent's own space, writes there are free */
   scratch?: string
+  /** aliases defined earlier in this command (`alias s=sudo; s …`) */
+  aliases: Map<string, string>
   /** classify a nested command string (bash -c, eval, $(..)) */
   recurse(src: string): V
   /** classify a word list as one simple command (find -exec, xargs, wrappers) */
@@ -53,11 +59,36 @@ export function v(effect: Effect, reason?: string, paths: string[] = []): V {
   return { effect, reason, paths }
 }
 
-/** the stronger of two verdicts (the first wins ties); paths are merged */
+/** a verdict only a human can approve: sudo and friends, or a command tack can't check */
+export function privileged(effect: Effect, reason: string): V {
+  return { effect, reason, paths: [], privileged: reason }
+}
+
+/** a nested verdict worth surfacing: it does more than read and write the workspace, or it carries a guard flag */
+export function notable(r: V): boolean {
+  return (r.effect !== 'read' && r.effect !== 'local') || !!r.privileged || !!r.catastrophic
+}
+
+/** a verdict on the hard-deny list: the human has to type the command back */
+export function catastrophic(reason: string): V {
+  return { effect: 'destructive', reason, paths: [], catastrophic: reason }
+}
+
+/** copy the guard flags of `from` onto `to` (rules that rebuild a verdict from a nested one) */
+export function carry(to: V, from: V | null | undefined): V {
+  if (!from?.privileged && !from?.catastrophic) return to
+  return { ...to, privileged: to.privileged ?? from.privileged, catastrophic: to.catastrophic ?? from.catastrophic }
+}
+
+/** the stronger of two verdicts (the first wins ties); paths are merged, and the guard flags are never lost */
 export function max(a: V, b: V): V {
   const paths = b.paths.length ? [...a.paths, ...b.paths] : a.paths
-  if (RANK[b.effect] > RANK[a.effect]) return { effect: b.effect, reason: b.reason ?? a.reason, paths }
-  return { effect: a.effect, reason: a.reason ?? (RANK[b.effect] === RANK[a.effect] ? b.reason : undefined), paths }
+  const out: V = RANK[b.effect] > RANK[a.effect] ? { effect: b.effect, reason: b.reason ?? a.reason, paths } : { effect: a.effect, reason: a.reason ?? (RANK[b.effect] === RANK[a.effect] ? b.reason : undefined), paths }
+  const p = a.privileged ?? b.privileged
+  const c = a.catastrophic ?? b.catastrophic
+  if (p) out.privileged = p
+  if (c) out.catastrophic = c
+  return out
 }
 
 export function word(text: string): Word {
@@ -175,8 +206,8 @@ export function resolveWord(w: Word, x: Ctx): string | null {
   return resolve(x.cwd, t)
 }
 
-const HARMLESS_DEV = /^\/dev\/(null|zero|stdout|stderr|stdin|tty|fd\/\d+|random|urandom)$/
-const DISK_DEV = /^\/dev\/r?(sd|hd|vd|xvd|nvme|disk|mmcblk|md|dm-|loop)/
+export const HARMLESS_DEV = /^\/dev\/(null|zero|stdout|stderr|stdin|tty|fd\/\d+|random|urandom)$/
+export const DISK_DEV = /^\/dev\/r?(sd|hd|vd|xvd|nvme|disk|mmcblk|md|dm-|loop)/
 
 export type Touch = 'write' | 'remove' | 'remove-tree' | 'chmod-tree' | 'truncate'
 
@@ -197,7 +228,7 @@ export function touch(w: Word, x: Ctx, kind: Touch, label: string): V {
   const clean = abs.endsWith(ITEM) ? dirname(abs) : abs
   const root = realOf(x.root)
   if (HARMLESS_DEV.test(clean)) return v('read')
-  if (DISK_DEV.test(clean)) return v('destructive', `${label} writes straight to a disk device`)
+  if (DISK_DEV.test(clean)) return catastrophic(`${label} writes straight to a disk device (${clean})`)
   const home = homedir()
   if (x.scratch && isInside(realOf(x.scratch), clean)) return v('local', undefined, [clean])
   if (!isInside(root, clean)) {

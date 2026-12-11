@@ -24,7 +24,7 @@ import {
   type ParsedSlash,
 } from './commands.ts'
 import { fmtAgo, formatFileChanges, formatRestore, formatStats, homePath } from './format.ts'
-import { formatApproval, formatDetails, formatQuestion, parseApprovalAnswer, parseAskAnswer } from './prompts.ts'
+import { formatApproval, formatDetails, formatQuestion, parseApprovalAnswer, parseAskAnswer, parseConfirmAnswer } from './prompts.ts'
 import { Renderer, type RenderSink } from './render.ts'
 import { menuKey, shellContext, slashMenu } from './menu.ts'
 import { clipboardImage, codeBlocks, copyText } from './clipboard.ts'
@@ -560,13 +560,29 @@ class Repl implements QuestionHost {
 
   approve(req: ApprovalRequest): Promise<ApprovalDecision> {
     const t = this.#t
+    if (req.guard?.kind === 'catastrophic') {
+      const confirm = req.guard.confirm ?? ''
+      return this.#question<ApprovalDecision>(
+        formatApproval(req, t, this.#screen.columns),
+        t.red('type it to run ') + t.accent(GLYPH.prompt + ' '),
+        (line) => {
+          const a = parseConfirmAnswer(line, confirm)
+          if (a.kind === 'details') return { done: false, say: formatDetails(req.input, t) }
+          if (a.kind === 'again') return { done: false, say: [t.yellow(a.message)] }
+          if (a.decision.kind === 'deny' && a.decision.feedback === "the user's confirmation didn't match the command") this.#r.note("that didn't match the command, so it won't run")
+          return { done: true, value: a.decision }
+        },
+        { kind: 'deny', feedback: 'the user interrupted instead of answering.' },
+        true,
+      )
+    }
     return this.#question<ApprovalDecision>(
       formatApproval(req, t, this.#screen.columns),
       t.dim('allow? ') + t.accent(GLYPH.prompt + ' '),
       (line) => {
-        const a = parseApprovalAnswer(line, { review: !!req.reviewerAvailable })
+        const a = parseApprovalAnswer(line, { review: !!req.reviewerAvailable && !req.guard, session: !req.guard })
         if (a.kind === 'details') return { done: false, say: formatDetails(req.input, t) }
-        if (a.kind === 'again') return { done: false, say: [t.dim(`y allows · a allows for this session · n denies (a reason can follow) · d shows the input${req.reviewerAvailable ? ' · r lets the reviewer decide (R: from now on)' : ''}`)] }
+        if (a.kind === 'again') return { done: false, say: [t.dim(req.guard ? 'y allows this once · n denies (a reason can follow) · d shows the input' : `y allows · a allows for this session · n denies (a reason can follow) · d shows the input${req.reviewerAvailable ? ' · r lets the reviewer decide (R: from now on)' : ''}`)] }
         if (a.decision.kind === 'allow_session') this.#r.note('allowed for the rest of this session')
         if (a.decision.kind === 'review') this.#r.note('asking the reviewer…')
         // "yes, and also …": the yes answers the prompt, the rest goes to the agent

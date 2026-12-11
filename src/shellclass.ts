@@ -10,7 +10,9 @@ import { parseShell } from './tools/shell-parse.ts'
 import type { SimpleCommand, Word } from './tools/shell-parse.ts'
 import * as N from './tools/shell-rules-net.ts'
 import * as R from './tools/shell-rules.ts'
-import { hasFlag, isFlag, itemUnder, max, positionals, realOf, render, resolveWord, touch, v, word } from './tools/shell-rules.ts'
+import { carry, hasFlag, isFlag, notable, itemUnder, max, positionals, privileged, realOf, render, resolveWord, touch, v, word, catastrophic } from './tools/shell-rules.ts'
+import { ROOT_RUNNERS, forkBomb, hardDeny, rootTarget } from './tools/shell-guard.ts'
+import { readFileSync, statSync } from 'node:fs'
 import type { Call, Ctx, Rule, V } from './tools/shell-rules.ts'
 import type { Classification } from './types.ts'
 
@@ -144,13 +146,19 @@ for (const d of DB) RULES[d] = N.dbClient
 
 const KEYWORDS = new Set(['{', '}', '!', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'esac', 'time'])
 const HEADS = new Set(['for', 'case', 'select', 'function', 'coproc'])
-const FORK_BOMB = /(\S+)\s*\(\)\s*\{[^}]*\1\s*\|\s*\1/
 const MAX_DEPTH = 6
 
 export function classifyCommand(command: string, opts: { root: string; cwd: string; scratch?: string }): Classification {
   const r = classifyString(command, { root: opts.root, cwd: opts.cwd, depth: 0, src: command, scratch: opts.scratch })
   const paths = [...new Set(r.paths)]
-  return { effect: r.effect, reason: r.reason ?? (r.effect === 'read' ? 'read-only command' : undefined), ...(paths.length ? { paths } : {}) }
+  return {
+    effect: r.effect,
+    reason: r.catastrophic ?? r.reason ?? (r.effect === 'read' ? 'read-only command' : undefined),
+    ...(paths.length ? { paths } : {}),
+    // only a human can approve these; the hard-deny ones have to be typed back
+    ...(r.privileged ? { privileged: r.privileged } : {}),
+    ...(r.catastrophic ? { catastrophic: r.catastrophic, confirm: command } : {}),
+  }
 }
 
 interface Base {
@@ -160,15 +168,17 @@ interface Base {
   src: string
   vars?: Map<string, string | null>
   downloaded?: Set<string>
+  aliases?: Map<string, string>
   scratch?: string
 }
 
 function classifyString(src: string, base: Base): V {
-  if (base.depth > MAX_DEPTH) return v('local', 'commands nested too deeply to check')
-  if (FORK_BOMB.test(src)) return v('destructive', 'looks like a fork bomb')
+  if (base.depth > MAX_DEPTH) return privileged('process', 'commands nested too deeply to check')
   const parsed = parseShell(src)
+  if (forkBomb(parsed.commands)) return catastrophic('a fork bomb: it starts copies of itself until the machine stops responding')
   const vars = base.vars ?? new Map<string, string | null>()
   const downloaded = base.downloaded ?? new Set<string>()
+  const aliases = base.aliases ?? new Map<string, string>()
   const x: Ctx = {
     root: base.root,
     cwd: base.cwd,
@@ -178,7 +188,8 @@ function classifyString(src: string, base: Base): V {
     scratch: base.scratch,
     vars,
     downloaded,
-    recurse: (inner) => classifyString(inner, { root: base.root, cwd: x.cwd, depth: base.depth + 1, src: base.src, vars, downloaded, scratch: base.scratch }),
+    aliases,
+    recurse: (inner) => classifyString(inner, { root: base.root, cwd: x.cwd, depth: base.depth + 1, src: base.src, vars, downloaded, aliases, scratch: base.scratch }),
     dispatch: (words, cmd, prev) => dispatch(words, cmd, prev, x),
   }
   let out = v('read')
@@ -189,7 +200,8 @@ function classifyString(src: string, base: Base): V {
     out = max(out, simple(cmds[k], prev, x))
   }
   for (const sub of parsed.substitutions) out = max(out, x.recurse(sub))
-  if (parsed.error) out = max(out, v('local', `couldn't fully parse the command (${parsed.error})`))
+  // a command tack can't read is treated like sudo: a human decides
+  if (parsed.error) out = max(out, privileged('local', `couldn't fully parse the command (${parsed.error})`))
   return out
 }
 
@@ -279,10 +291,15 @@ function dispatch(words: Word[], cmd: SimpleCommand, prev: SimpleCommand[], x: C
   if (!head) return v('read')
   if (head.dynamic) return dynamicHead(words, cmd, prev, x)
   if (head.glob) return v('process', `runs whatever file matches the pattern ${head.raw}`)
+  // an alias defined earlier in this command (`alias s=sudo; s rm -rf /`) runs its definition
+  if (!head.quoted && x.aliases.has(head.text) && x.depth < MAX_DEPTH) {
+    const def = parseShell(x.aliases.get(head.text)!).commands[0]?.words ?? []
+    if (def.length && def[0].text !== head.text) return x.dispatch([...def, ...words.slice(1)], cmd, prev)
+  }
   const name = basename(head.text)
   const args = words.slice(1)
   const c: Call = { name, args, words, cmd, prev }
-  return max(command(c, x), credentialArgs(c, x))
+  return max(max(command(c, x), credentialArgs(c, x)), hardDeny(c, x))
 }
 
 /** pointing any command at a credential file reads it (cat, cp, base64, scp, tar, ...) */
@@ -300,7 +317,7 @@ function credentialArgs(c: Call, x: Ctx): V {
 function command(c: Call, x: Ctx): V {
   const { name, args, words, cmd, prev } = c
   const head = words[0]
-  if (['sudo', 'doas', 'su', 'pkexec', 'run0'].includes(name)) return v('destructive', `${name} runs as root`)
+  if (ROOT_RUNNERS.has(name)) return rootRunner(c, x)
   if (name === 'env') return envCmd(c, x)
   if (WRAPPERS[name]) return wrapped(c, x)
   if (name === 'timeout' || name === 'gtimeout') {
@@ -324,7 +341,9 @@ function command(c: Call, x: Ctx): V {
     let out = v('read')
     for (const a of positionals(args)) {
       const eq = a.text.indexOf('=')
-      if (eq > 0) out = max(out, x.recurse(a.text.slice(eq + 1)))
+      if (eq <= 0) continue
+      x.aliases.set(a.text.slice(0, eq), a.text.slice(eq + 1))
+      out = max(out, x.recurse(a.text.slice(eq + 1)))
     }
     return out
   }
@@ -349,7 +368,8 @@ function command(c: Call, x: Ctx): V {
       x.venv = true
       return v('read')
     }
-    return max(v('local', `${name} ${f?.raw ?? ''} runs a script in the shell`), scriptSource(f, c, x))
+    if (!f) return v('read')
+    return max(v('local', `${name} ${f.raw} runs a script in the shell`), shellScriptFile(f, name, x))
   }
   if (SHELLS.has(name)) return shell(c, x)
   if (INTERPRETERS.has(name) || /^python3\.\d+$/.test(name)) return interpreter(c, x)
@@ -364,7 +384,8 @@ function command(c: Call, x: Ctx): V {
   // running a file this same command just downloaded is `curl | sh` with extra steps
   if (head.text.includes('/')) {
     const abs = resolveWord(head, x)
-    if (abs && x.downloaded.has(abs)) return v('process', `runs ${head.raw}, which this command downloads first`)
+    if (abs && x.downloaded.has(abs)) return privileged('process', `runs ${head.raw}, which this command downloads first`)
+    if (abs && isShellScript(abs)) return shellScriptFile(head, `./${basename(abs)}`, x)
   }
   return v('local', `runs ${render(c)}`)
 }
@@ -381,7 +402,7 @@ function dynamicHead(words: Word[], cmd: SimpleCommand, prev: SimpleCommand[], x
   const m = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(t)
   if (m && x.vars.has(m[1])) {
     const val = x.vars.get(m[1])
-    if (val === null || val === undefined) return v('process', `runs a command whose name is only known at runtime (${head.raw})`)
+    if (val === null || val === undefined) return privileged('process', `runs a command whose name is only known at runtime (${head.raw})`)
     const parsed = parseShell(val).commands[0]?.words ?? []
     return parsed.length ? x.dispatch([...parsed, ...words.slice(1)], cmd, prev) : v('read')
   }
@@ -390,10 +411,59 @@ function dynamicHead(words: Word[], cmd: SimpleCommand, prev: SimpleCommand[], x
     const inner = (sub[1] ?? sub[2]).trim()
     const which = /^(?:which|command\s+-v|type\s+-[pP])\s+([\w.+-]+)$/.exec(inner)
     if (which) return x.dispatch([word(which[1]), ...words.slice(1)], cmd, prev)
-    if (DOWNLOADER.test(inner)) return v('process', `runs a script downloaded at runtime (${clipText(inner)})`)
+    if (DOWNLOADER.test(inner)) return privileged('process', `runs a script downloaded at runtime (${clipText(inner)})`)
     if (ENV_PRINTER.test(inner) && words.length === 1) return v('local', `runs the shell setup that ${clipText(inner)} prints`)
   }
-  return v('process', `runs a command whose name is only known at runtime (${clipText(head.raw)})`)
+  return privileged('process', `runs a command whose name is only known at runtime (${clipText(head.raw)})`)
+}
+
+/** sudo, su, doas, pkexec, run0: always a human's call, and what they run is checked too (`sudo rm -rf /`) */
+function rootRunner(c: Call, x: Ctx): V {
+  const base = privileged('destructive', `${c.name} runs as root`)
+  if (c.name === 'sudoedit') return base
+  const t = rootTarget(c.name, c.args)
+  if (t.script !== undefined) return max(base, x.recurse(t.script))
+  return t.words.length ? max(base, x.dispatch(t.words, c.cmd, c.prev)) : max(base, privileged('destructive', `${c.name} opens a root shell`))
+}
+
+/** a shell script file some shell (or ./x.sh) runs: judged by what's in it, or a human's call when it can't be read */
+function shellScriptFile(w: Word, label: string, x: Ctx): V {
+  // `bash <(curl …)`, `source <(kubectl completion bash)`: the script is another command's output
+  const ps = /^[<>]\(([\s\S]*)\)$/.exec(w.text)
+  if (ps) {
+    if (DOWNLOADER.test(ps[1])) return privileged('process', `${label} runs a script downloaded at runtime`)
+    if (ENV_PRINTER.test(ps[1])) return v('read')
+    return privileged('local', `${label} runs what \`${clipText(ps[1])}\` prints, which can't be checked first`)
+  }
+  if (w.dynamic && /\$\(|`/.test(w.text) && DOWNLOADER.test(w.text)) return privileged('process', `${label} runs a script downloaded at runtime`)
+  const abs = resolveWord(w, x)
+  if (abs === null) return privileged('local', `${label} runs a script whose path is only known when it runs`)
+  if (x.downloaded.has(abs)) return privileged('process', `${label} runs ${w.raw}, which this command downloads first`)
+  let text: string
+  try {
+    if (statSync(abs).size > 512 * 1024) return privileged('local', `${label} runs ${w.raw}, which is too big to check`)
+    text = readFileSync(abs, 'utf8')
+  } catch {
+    return privileged('local', `${label} runs ${w.raw}, which tack can't read (it may not exist yet)`)
+  }
+  const r = x.recurse(text)
+  return r.effect === 'read' ? v('local', `${label} runs ${w.raw}`) : { ...r, reason: `${label} runs ${w.raw}: ${r.reason ?? r.effect}` }
+}
+
+/** a file that runs as a shell script when executed: a sh/bash/zsh shebang, or a .sh name without one */
+function isShellScript(abs: string): boolean {
+  try {
+    const head = readFileSync(abs, { encoding: 'utf8' }).slice(0, 200)
+    if (head.startsWith('#!')) return /^#!\s*(\S*\/)?(env\s+)?(ba|z|da|k|mk)?sh\b/.test(head)
+    return /\.(sh|bash|zsh)$/.test(abs)
+  } catch {
+    return false
+  }
+}
+
+/** a word whose only expansions are variables assigned literally earlier in the command */
+function resolvable(w: Word, x: Ctx): boolean {
+  return !/`|\$\(/.test(w.text) && [...w.text.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)].every((m) => typeof x.vars.get(m[1]) === 'string')
 }
 
 function clipText(s: string): string {
@@ -405,18 +475,18 @@ function clipText(s: string): string {
 function scriptSource(w: Word | undefined, c: Call, x: Ctx): V {
   if (!w) {
     // the script arrives on stdin
-    if (c.prev.some((p) => DOWNLOADER.test(' ' + (p.words[0]?.text ?? '') + ' '))) return v('process', `pipes a downloaded script into ${c.name}`)
+    if (c.prev.some((p) => DOWNLOADER.test(' ' + (p.words[0]?.text ?? '') + ' '))) return privileged('process', `pipes a downloaded script into ${c.name}`)
     return v('read')
   }
   if (w.dynamic) {
     const ps = /^[<>]\(([\s\S]*)\)$/.exec(w.text)
-    if (ps && DOWNLOADER.test(ps[1])) return v('process', `${c.name} runs a script downloaded at runtime`)
+    if (ps && DOWNLOADER.test(ps[1])) return privileged('process', `${c.name} runs a script downloaded at runtime`)
     if (ps && ENV_PRINTER.test(ps[1])) return v('read')
-    if (!ps && /\$\(|`/.test(w.text) && DOWNLOADER.test(w.text)) return v('process', `${c.name} runs a script downloaded at runtime`)
+    if (!ps && /\$\(|`/.test(w.text) && DOWNLOADER.test(w.text)) return privileged('process', `${c.name} runs a script downloaded at runtime`)
     return v('read') // `bash "$f"` in a loop is just a script like any other
   }
   const abs = resolveWord(w, x)
-  if (abs && x.downloaded.has(abs)) return v('process', `${c.name} runs ${w.raw}, which this command downloads first`)
+  if (abs && x.downloaded.has(abs)) return privileged('process', `${c.name} runs ${w.raw}, which this command downloads first`)
   return v('read')
 }
 
@@ -489,6 +559,14 @@ function xargs(c: Call, x: Ctx): V {
   const item = itemUnder(x.cwd)
   let inner = c.args.slice(i)
   if (!inner.length) return v('read') // defaults to echo
+  // `echo / | xargs rm -rf`: when the input is literal, judge the command with it
+  const feeder = c.prev[c.prev.length - 1]
+  const fname = basename(feeder?.words[0]?.text ?? '')
+  const literal = feeder && (fname === 'echo' || fname === 'printf') && feeder.words.slice(1).every((w) => !w.dynamic) ? feeder.words.slice(1).filter((w) => !isFlag(w)).flatMap((w) => w.text.split(/\s+/)).filter(Boolean).map(word) : null
+  if (literal?.length) {
+    if (replace) return literal.reduce((acc, it) => max(acc, x.dispatch(inner.map((w) => (w.text.includes(replace!) ? { ...w, text: w.text.split(replace!).join(it.text) } : w)), c.cmd, c.prev)), v('read'))
+    return x.dispatch([...inner, ...literal], c.cmd, c.prev)
+  }
   if (replace) inner = inner.map((w) => (w.text.includes(replace!) ? { ...w, text: w.text.split(replace!).join(item.text) } : w))
   else inner = [...inner, item]
   return x.dispatch(inner, c.cmd, c.prev)
@@ -501,10 +579,11 @@ function shell(c: Call, x: Ctx): V {
     if (!a.quoted && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a.text)) {
       const script = c.args[i + 1]
       if (!script) return v('local', `${c.name} -c with no command`)
-      if (script.dynamic) return max(v('local', `${c.name} -c runs a command built at runtime`), x.recurse(script.text))
+      // the recursion's reason first: "downloaded at runtime" says more than "built at runtime"
+      if (script.dynamic && !resolvable(script, x)) return max(x.recurse(script.text), privileged('local', `${c.name} -c runs a command built at runtime`))
       return x.recurse(script.text)
     }
-    if (!a.text.startsWith('-') || a.quoted) return max(v('local', `${c.name} runs the script ${a.raw}`), scriptSource(a, c, x))
+    if (!a.text.startsWith('-') || a.quoted) return max(v('local', `${c.name} runs the script ${a.raw}`), shellScriptFile(a, c.name, x))
   }
   if (c.cmd.stdinText !== undefined) return x.recurse(c.cmd.stdinText)
   if (c.prev.length) {
@@ -515,7 +594,8 @@ function shell(c: Call, x: Ctx): V {
     if ((fname === 'echo' || fname === 'printf') && feeder.words.slice(1).every((w) => !w.dynamic)) {
       return x.recurse(feeder.words.slice(1).filter((w) => !isFlag(w)).map((w) => w.text).join(' '))
     }
-    return v('local', `${c.name} runs a script from its input`)
+    // text tack can't see, run as a script: treated like sudo
+    return privileged('local', `${c.name} runs whatever ${fname || 'the previous command'} prints, which can't be checked first`)
   }
   return v('local', `starts an interactive ${c.name}`)
 }
@@ -526,7 +606,9 @@ function interpreter(c: Call, x: Ctx): V {
   const code = inlineCode(c)
   if (code !== null) {
     const base = c.name === 'osascript' ? v('process', 'osascript runs AppleScript that can control other apps') : v('local', `runs inline ${c.name} code`)
-    return max(base, judgeCode(code, x))
+    // `do shell script … with administrator privileges` is sudo with a password dialog
+    const admin = c.name === 'osascript' && /with\s+administrator\s+privileges/i.test(code) ? privileged('destructive', 'osascript runs a shell command as root (with administrator privileges)') : v('read')
+    return max(max(base, admin), judgeCode(code, x))
   }
   if (args.length === 0 && c.name !== 'osascript') {
     if (c.cmd.stdinText !== undefined) return max(v('local', `runs ${c.name} code from a heredoc`), judgeCode(c.cmd.stdinText, x))
@@ -606,7 +688,7 @@ function judgeCode(code: string, x: Ctx): V {
   for (const cand of candidates) {
     if (!cand.trim() || cand.length > 2000) continue
     const r = x.recurse(cand)
-    if (r.effect !== 'read' && r.effect !== 'local') out = max(out, { ...r, reason: `the inline code runs \`${clipText(cand)}\`: ${r.reason ?? r.effect}` })
+    if (notable(r)) out = max(out, { ...r, reason: `the inline code runs \`${clipText(cand)}\`: ${r.reason ?? r.effect}` })
   }
   return max(v('local', 'the inline code runs other programs'), out)
 }
@@ -619,11 +701,18 @@ function unescapeLit(s: string): string {
 export function classifyCode(code: string, opts: { root: string; cwd: string }): Classification {
   const vars = new Map<string, string | null>()
   const downloaded = new Set<string>()
-  const x = { root: opts.root, cwd: opts.cwd, depth: 1, venv: false, src: code, vars, downloaded } as Ctx
-  x.recurse = (inner) => classifyString(inner, { root: opts.root, cwd: opts.cwd, depth: 2, src: inner, vars, downloaded })
+  const aliases = new Map<string, string>()
+  const x = { root: opts.root, cwd: opts.cwd, depth: 1, venv: false, src: code, vars, downloaded, aliases } as Ctx
+  x.recurse = (inner) => classifyString(inner, { root: opts.root, cwd: opts.cwd, depth: 2, src: inner, vars, downloaded, aliases })
   x.dispatch = (words, cmd, prev) => dispatch(words, cmd, prev, x)
   const r = max(v('local', 'runs code in a repl'), judgeCode(code, x))
-  return { effect: r.effect, reason: r.reason, ...(r.paths.length ? { paths: [...new Set(r.paths)] } : {}) }
+  return {
+    effect: r.effect,
+    reason: r.catastrophic ?? r.reason,
+    ...(r.paths.length ? { paths: [...new Set(r.paths)] } : {}),
+    ...(r.privileged ? { privileged: r.privileged } : {}),
+    ...(r.catastrophic ? { catastrophic: r.catastrophic, confirm: code } : {}),
+  }
 }
 
 export { parseShell } from './tools/shell-parse.ts'
