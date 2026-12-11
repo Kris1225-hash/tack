@@ -4,7 +4,7 @@
 // the raw string, so `rm -r -f "$HOME"` and `/bin/rm --recursive --force ~/` read the same.
 import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { DISK_DEV, HARMLESS_DEV, ITEM, catastrophic as hard, isFlag, max, positionals, privileged, resolveWord, v } from './shell-rules.ts'
+import { DISK_DEV, HARMLESS_DEV, ITEM, catastrophic as hard, followLinks, isFlag, max, positionals, privileged, resolveWord, v } from './shell-rules.ts'
 import type { Call, Ctx, V } from './shell-rules.ts'
 import type { SimpleCommand, Word } from './shell-parse.ts'
 
@@ -37,8 +37,10 @@ export function criticalDir(abs: string): string | null {
 function target(w: Word, x: Ctx): { critical: string | null; pattern: boolean; unknown: boolean } {
   const pattern = /[*?]/.test(w.text.replace(ITEM, ''))
   if (w.text.includes(ITEM)) return { critical: null, pattern, unknown: true }
-  const abs = resolveWord(w, x)
-  if (abs === null) return { critical: null, pattern, unknown: true }
+  const raw = resolveWord(w, x)
+  if (raw === null) return { critical: null, pattern, unknown: true }
+  // a symlink made earlier in this command: `rm -rf l/` deletes what it points to
+  const abs = x.links.has(raw) && !/\/$/.test(w.text) ? raw : followLinks(raw, x)
   return { critical: criticalDir(abs), pattern, unknown: false }
 }
 
@@ -192,11 +194,11 @@ export function forkBomb(cmds: SimpleCommand[]): boolean {
 }
 
 /** commands that run what follows them as root */
-export const ROOT_RUNNERS = new Set(['sudo', 'sudoedit', 'doas', 'su', 'pkexec', 'run0'])
+export const ROOT_RUNNERS = new Set(['sudo', 'sudoedit', 'doas', 'su', 'pkexec', 'run0', 'runuser', 'setpriv', 'chroot'])
 
 /** the command a root runner runs, as words (empty for a bare shell: sudo -s, sudo -i, su -) */
 export function rootTarget(name: string, args: Word[]): { words: Word[]; script?: string } {
-  if (name === 'su') {
+  if (name === 'su' || (name === 'runuser' && args.some((a) => a.text === '-c' || a.text === '--command' || a.text.startsWith('--command=')))) {
     // su [-] [user] [-c 'cmd']
     const i = args.findIndex((a) => a.text === '-c' || a.text === '--command')
     if (i >= 0 && args[i + 1]) return { words: [], script: args[i + 1].text }
@@ -209,6 +211,9 @@ export function rootTarget(name: string, args: Word[]): { words: Word[]; script?
     doas: ['-u', '-C'],
     pkexec: ['--user'],
     run0: ['-u', '--user', '-g', '--group', '-D', '--chdir', '--setenv', '--property', '--slice', '--unit', '--description', '--nice', '--machine'],
+    runuser: ['-u', '--user', '-g', '--group', '-G', '--supp-group', '-w', '--whitelist-environment'],
+    setpriv: ['--reuid', '--regid', '--ruid', '--rgid', '--euid', '--egid', '--groups', '--inh-caps', '--ambient-caps', '--bounding-set', '--securebits', '--pdeathsig', '--selinux-label', '--apparmor-profile', '--landlock-access', '--landlock-rule', '--seccomp-filter', '--reset-env'],
+    chroot: ['--userspec', '--groups'],
   }
   const takes = valued[name] ?? []
   let i = 0
@@ -226,6 +231,7 @@ export function rootTarget(name: string, args: Word[]): { words: Word[]; script?
     if (t.startsWith('-')) continue
     break
   }
-  return { words: args.slice(i) }
+  // chroot NEWROOT [cmd]: the new root comes first
+  return { words: args.slice(name === 'chroot' ? i + 1 : i) }
 }
 

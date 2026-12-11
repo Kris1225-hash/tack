@@ -3,9 +3,9 @@
 // commands (src/tools/shell-parse.ts); each is classified by its own rule and the
 // strongest effect wins. nested strings (bash -c, eval, $(..), find -exec, xargs) are
 // classified recursively. unknown commands that stay on this machine count as `local`.
-import { homedir } from 'node:os'
-import { basename } from 'node:path'
-import { credentialPath } from './tools/paths.ts'
+import { homedir, tmpdir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+import { credentialPath, isInside } from './tools/paths.ts'
 import { parseShell } from './tools/shell-parse.ts'
 import type { SimpleCommand, Word } from './tools/shell-parse.ts'
 import * as N from './tools/shell-rules-net.ts'
@@ -13,9 +13,9 @@ import * as R from './tools/shell-rules.ts'
 import { RULES_HOST } from './tools/shell-rules-host.ts'
 import { carry, hasFlag, isFlag, notable, itemUnder, max, positionals, privileged, realOf, render, resolveWord, touch, v, word, catastrophic } from './tools/shell-rules.ts'
 import { ROOT_RUNNERS, forkBomb, hardDeny, rootTarget } from './tools/shell-guard.ts'
-import { readFileSync, statSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import type { Call, Ctx, Rule, V } from './tools/shell-rules.ts'
-import type { Classification } from './types.ts'
+import type { Classification, Effect } from './types.ts'
 
 const READ = new Set([
   'ls', 'cat', 'head', 'tail', 'wc', 'rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack', 'pwd', 'echo', 'printf', 'which', 'type', 'whereis',
@@ -32,7 +32,11 @@ const READ = new Set([
 ])
 
 /** commands that run the rest of their args as a command */
-const WRAPPERS: Record<string, { valued: string[]; flagsOnly?: boolean }> = {
+/**
+ * commands that run the rest of their args as a command. `skip`: positionals before the
+ * command (taskset MASK cmd, chrt PRIO cmd, flock FILE cmd); `floor`: the least it counts as
+ */
+const WRAPPERS: Record<string, { valued: string[]; flagsOnly?: boolean; skip?: number; floor?: Effect }> = {
   nice: { valued: ['-n', '--adjustment'] },
   nohup: { valued: [] },
   time: { valued: ['-o', '-f'] },
@@ -45,7 +49,29 @@ const WRAPPERS: Record<string, { valued: string[]; flagsOnly?: boolean }> = {
   unbuffer: { valued: [] },
   chronic: { valued: [] },
   ionice: { valued: ['-c', '-n', '-p'] },
-  taskset: { valued: [] },
+  taskset: { valued: [], skip: 1 },
+  chrt: { valued: ['-T', '--sched-runtime', '-P', '--sched-period', '-D', '--sched-deadline'], skip: 1 },
+  'ssh-agent': { valued: ['-a', '-E', '-P', '-t', '-O'] },
+  'dbus-run-session': { valued: ['--config-file', '--dbus-daemon'] },
+  unshare: { valued: ['--map-user', '--map-group', '--setgroups', '-S', '--setuid', '-G', '--setgid', '--propagation', '-w', '--wd', '-R', '--root', '--map-users', '--map-groups'], floor: 'process' },
+  nsenter: { valued: ['-t', '--target', '-S', '--setuid', '-G', '--setgid', '-w', '--wd', '-r', '--root', '-W', '--wdns'], floor: 'process' },
+  strace: { valued: ['-o', '-e', '-s', '-u', '-E', '-O', '-a', '-b', '-P', '-X', '-I', '-S'] },
+  ltrace: { valued: ['-o', '-e', '-s', '-u', '-a', '-n', '-A', '-D', '-L', '-x'] },
+  'xvfb-run': { valued: ['-n', '-s', '-f', '-e', '-p', '-w', '--server-num', '--server-args', '--auth-file', '--error-file', '--xauth-protocol', '--wait'] },
+  prlimit: { valued: [] },
+  numactl: { valued: ['-C', '-N', '-m', '-p', '-i', '--cpunodebind', '--membind', '--physcpubind', '--preferred', '--interleave'] },
+  cgexec: { valued: ['-g'] },
+  firejail: { valued: [] },
+  eatmydata: { valued: [] },
+  fakeroot: { valued: ['-l', '-s', '-i', '--lib', '--faked'] },
+  nocache: { valued: [] },
+  catchsegv: { valued: [] },
+  torsocks: { valued: ['-u', '-p', '-a', '-P'] },
+  tsocks: { valued: [] },
+  proxychains: { valued: ['-f'] },
+  proxychains4: { valued: ['-f'] },
+  valgrind: { valued: [] },
+  'systemd-inhibit': { valued: ['--what', '--who', '--why', '--mode'] },
   doppler: { valued: [] },
   dotenv: { valued: ['-e', '-c'] },
   'with-contenv': { valued: [] },
@@ -171,6 +197,7 @@ interface Base {
   vars?: Map<string, string | null>
   downloaded?: Set<string>
   aliases?: Map<string, string>
+  links?: Map<string, string>
   scratch?: string
 }
 
@@ -181,6 +208,7 @@ function classifyString(src: string, base: Base): V {
   const vars = base.vars ?? new Map<string, string | null>()
   const downloaded = base.downloaded ?? new Set<string>()
   const aliases = base.aliases ?? new Map<string, string>()
+  const links = base.links ?? new Map<string, string>()
   const x: Ctx = {
     root: base.root,
     cwd: base.cwd,
@@ -191,7 +219,8 @@ function classifyString(src: string, base: Base): V {
     vars,
     downloaded,
     aliases,
-    recurse: (inner) => classifyString(inner, { root: base.root, cwd: x.cwd, depth: base.depth + 1, src: base.src, vars, downloaded, aliases, scratch: base.scratch }),
+    links,
+    recurse: (inner) => classifyString(inner, { root: base.root, cwd: x.cwd, depth: base.depth + 1, src: base.src, vars, downloaded, aliases, links, scratch: base.scratch }),
     dispatch: (words, cmd, prev) => dispatch(words, cmd, prev, x),
   }
   let out = v('read')
@@ -231,6 +260,8 @@ function simple(cmd: SimpleCommand, prev: SimpleCommand[], x: Ctx): V {
   }
   for (const a of assigned) out = max(out, assignment(a, x, !words.length))
   if (!words.length) return out
+  // `IFS=_; X=rm_-rf_~; $X`: once IFS changes, an unquoted expansion splits in ways tack can't follow
+  if (x.vars.has('IFS') && words.some((w) => w.dynamic && !w.quoted)) out = max(out, privileged('local', "IFS was changed, so how this line splits into words can't be checked"))
   const head = words[0]
   if (!head.quoted && head.text === 'function') {
     // `function f { git push; }`: the body is a command too
@@ -374,7 +405,15 @@ function command(c: Call, x: Ctx): V {
       return v('read')
     }
     if (!f) return v('read')
-    return max(v('local', `${name} ${f.raw} runs a script in the shell`), shellScriptFile(f, name, x))
+    return max(v('local', `${name} ${f.raw} runs a script in the shell`), shellScriptFile(f, name, x, c))
+  }
+  const runner = commandRunner(c, x)
+  if (runner) return runner
+  // ln -s is judged like cp below; remember the link so later words that go through it land where it points
+  if (name === 'ln' && args.some((a) => !a.quoted && (a.text === '--symbolic' || /^-[a-zA-Z]*s/.test(a.text)))) {
+    const made = RULES.ln(c, x) // the link itself is judged before it exists
+    noteLink(c, x)
+    return made
   }
   if (SHELLS.has(name)) return shell(c, x)
   if (INTERPRETERS.has(name) || /^python3\.\d+$/.test(name)) return interpreter(c, x)
@@ -392,7 +431,39 @@ function command(c: Call, x: Ctx): V {
     if (abs && x.downloaded.has(abs)) return privileged('process', `runs ${head.raw}, which this command downloads first`)
     if (abs && isShellScript(abs)) return shellScriptFile(head, `./${basename(abs)}`, x)
   }
+  // a command tack doesn't know, pointed at a path outside the workspace: a snapshot can't undo what it does there
+  const outside = outsideArg(c, x)
+  if (outside) return v('process', `runs ${render(c)} on ${outside}, outside the workspace`)
   return v('local', `runs ${render(c)}`)
+}
+
+/** `ln -s TARGET LINK`: later words in this command that go through LINK really go to TARGET */
+function noteLink(c: Call, x: Ctx): void {
+  const pos = positionals(c.args, ['-t', '--target-directory', '-S', '--suffix'])
+  if (pos.length < 2) return
+  const target = pos[0]
+  let link = resolveWord(pos[pos.length - 1], x)
+  if (!link) return
+  try {
+    if (statSync(link).isDirectory()) link = join(link, basename(target.text))
+  } catch {}
+  const t = /^[/~$]/.test(target.text) ? resolveWord(target, x) : target.dynamic ? null : resolve(dirname(link), target.text)
+  if (t) x.links.set(link, t)
+}
+
+const TEMP_DIRS = [tmpdir(), '/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp', '/var/folders', '/private/var/folders', '/dev/null', '/dev/stdout', '/dev/stderr']
+/** the first argument that names a path outside the workspace, scratch and temp dirs (shown short), or null */
+function outsideArg(c: Call, x: Ctx): string | null {
+  for (const a of c.args) {
+    const text = isFlag(a) ? (a.text.includes('=') ? a.text.slice(a.text.indexOf('=') + 1) : '') : a.text
+    if (!/^(~|\/|\$HOME\b|\$\{HOME\})/.test(text)) continue
+    const abs = resolveWord({ ...a, text }, x)
+    if (!abs) continue
+    if (isInside(x.root, abs) || (x.scratch && isInside(x.scratch, abs)) || TEMP_DIRS.some((d) => abs === d || abs.startsWith(d + '/'))) continue
+    const home = homedir()
+    return abs === home ? '~' : abs.startsWith(home + '/') ? '~' + abs.slice(home.length) : abs
+  }
+  return null
 }
 
 const DOWNLOADER = /(^|[\s;|&(`!{])(\S*\/)?(curl|wget|http|https|xh|xhs|aria2c|fetch|lwp-download|lwp-request|GET|POST)(\s|$)/
@@ -432,7 +503,7 @@ function rootRunner(c: Call, x: Ctx): V {
 }
 
 /** a shell script file some shell (or ./x.sh) runs: judged by what's in it, or a human's call when it can't be read */
-function shellScriptFile(w: Word, label: string, x: Ctx): V {
+function shellScriptFile(w: Word, label: string, x: Ctx, c?: Call): V {
   // `bash <(curl …)`, `source <(kubectl completion bash)`: the script is another command's output
   const ps = /^[<>]\(([\s\S]*)\)$/.exec(w.text)
   if (ps) {
@@ -441,29 +512,204 @@ function shellScriptFile(w: Word, label: string, x: Ctx): V {
     return privileged('local', `${label} runs what \`${clipText(ps[1])}\` prints, which can't be checked first`)
   }
   if (w.dynamic && /\$\(|`/.test(w.text) && DOWNLOADER.test(w.text)) return privileged('process', `${label} runs a script downloaded at runtime`)
+  // `sh /dev/stdin <<< '…'`, `source /dev/stdin`, `bash -`: the script is what comes in on stdin
+  if (w.text === '-' || /^\/(dev\/stdin|dev\/fd\/0|proc\/self\/fd\/0)$/.test(w.text)) {
+    const fed = c ? stdinScript(c) : null
+    return fed !== null ? x.recurse(fed) : privileged('local', `${label} runs a script from its input, which can't be checked first`)
+  }
   const abs = resolveWord(w, x)
   if (abs === null) return privileged('local', `${label} runs a script whose path is only known when it runs`)
   if (x.downloaded.has(abs)) return privileged('process', `${label} runs ${w.raw}, which this command downloads first`)
-  let text: string
-  try {
-    if (statSync(abs).size > 512 * 1024) return privileged('local', `${label} runs ${w.raw}, which is too big to check`)
-    text = readFileSync(abs, 'utf8')
-  } catch {
-    return privileged('local', `${label} runs ${w.raw}, which tack can't read (it may not exist yet)`)
-  }
+  const text = readSmall(abs, 512 * 1024)
+  if (typeof text !== 'string') return privileged('local', `${label} runs ${w.raw}, which tack can't read (${text.why})`)
   const r = x.recurse(text)
   return r.effect === 'read' ? v('local', `${label} runs ${w.raw}`) : { ...r, reason: `${label} runs ${w.raw}: ${r.reason ?? r.effect}` }
 }
 
 /** a file that runs as a shell script when executed: a sh/bash/zsh shebang, or a .sh name without one */
 function isShellScript(abs: string): boolean {
+  const head = readHead(abs, 200)
+  if (head === null) return false
+  if (head.startsWith('#!')) return /^#!\s*(\S*\/)?(env\s+)?(ba|z|da|k|mk)?sh\b/.test(head)
+  return /\.(sh|bash|zsh)$/.test(abs)
+}
+
+/** a regular file's text, up to max bytes. never opens devices, fifos or sockets (they can block forever) */
+function readSmall(abs: string, max: number): string | { why: string } {
   try {
-    const head = readFileSync(abs, { encoding: 'utf8' }).slice(0, 200)
-    if (head.startsWith('#!')) return /^#!\s*(\S*\/)?(env\s+)?(ba|z|da|k|mk)?sh\b/.test(head)
-    return /\.(sh|bash|zsh)$/.test(abs)
+    const st = statSync(abs)
+    if (!st.isFile()) return { why: 'it is not a regular file' }
+    if (st.size > max) return { why: 'it is too big to check' }
+    return readFileSync(abs, 'utf8')
   } catch {
-    return false
+    return { why: 'it may not exist yet' }
   }
+}
+
+/** the first n bytes of a regular file, or null */
+function readHead(abs: string, n: number): string | null {
+  try {
+    if (!statSync(abs).isFile()) return null
+    const fd = openSync(abs, 'r')
+    try {
+      const buf = Buffer.alloc(n)
+      const got = readSync(fd, buf, 0, n, 0)
+      return buf.subarray(0, got).toString('utf8')
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return null
+  }
+}
+
+/** literal text fed to a command on stdin: a heredoc / here-string, or `echo …` / `printf …` piped in */
+function stdinScript(c: Call): string | null {
+  if (c.cmd.stdinText !== undefined) return c.cmd.stdinText
+  const feeder = c.prev[c.prev.length - 1]
+  const fname = basename(feeder?.words[0]?.text ?? '')
+  if (feeder && (fname === 'echo' || fname === 'printf') && feeder.words.slice(1).every((w) => !w.dynamic)) return feeder.words.slice(1).filter((w) => !isFlag(w)).map((w) => w.text).join(' ')
+  return null
+}
+
+/** the value of an option that takes one: `-c X`, `-cX`, `--command X`, `--command=X` */
+function optArg(args: Word[], short: string[], long: string[]): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i].text
+    if (short.includes(t) || long.includes(t)) return args[i + 1]?.text ?? null
+    // combined short flags ending in the option: `script -qc 'cmd'`
+    if (!args[i].quoted && /^-[a-zA-Z]{2,}$/.test(t) && short.some((s) => /^-[a-zA-Z]$/.test(s) && t.endsWith(s[1]))) return args[i + 1]?.text ?? null
+    for (const l of long) if (t.startsWith(l + '=')) return t.slice(l.length + 1)
+    for (const s of short) if (t.startsWith(s) && t.length > s.length && !args[i].quoted && /^-[a-zA-Z]$/.test(s)) return t.slice(s.length)
+  }
+  return null
+}
+
+/**
+ * commands whose options or input make them run other commands: busybox applets, flock,
+ * script -c, screen, systemd-run, at/batch, less +!, man -P, editors with -c/--eval, tcl.
+ * null when the command isn't one of these
+ */
+function commandRunner(c: Call, x: Ctx): V | null {
+  const { name, args } = c
+  switch (name) {
+    case 'busybox': {
+      // `busybox rm -rf ~`, `busybox su`: the applet is the command
+      if (!args.length || args[0].text.startsWith('-')) return v('read')
+      return x.dispatch(args, c.cmd, c.prev)
+    }
+    case 'flock': {
+      const cmd = optArg(args, ['-c'], ['--command'])
+      if (cmd !== null) return x.recurse(cmd)
+      let i = 0
+      for (; i < args.length && args[i].text.startsWith('-') && !args[i].quoted; i++) if (['-w', '--timeout', '-E', '--conflict-exit-code'].includes(args[i].text)) i++
+      const rest = args.slice(i + 1)
+      return rest.length ? x.dispatch(rest, c.cmd, c.prev) : v('local', 'flock takes a lock')
+    }
+    case 'script': {
+      const cmd = optArg(args, ['-c'], ['--command'])
+      return cmd !== null ? x.recurse(cmd) : v('local', 'script records a shell session')
+    }
+    case 'screen': {
+      if (args.some((a) => a.text === '-X' || /^-[a-zA-Z]*X/.test(a.text))) return privileged('process', 'screen -X types commands into a screen session, which can\'t be checked first')
+      if (args.some((a) => /^-(ls|list|wipe)$/.test(a.text))) return v('read')
+      let i = 0
+      for (; i < args.length && args[i].text.startsWith('-') && !args[i].quoted; i++) if (/^-[a-zA-Z]*[Scehpt]$/.test(args[i].text) && !/^-(dm|d|m|D|r|R|x)$/.test(args[i].text)) i++
+      const rest = args.slice(i)
+      return rest.length ? x.dispatch(rest, c.cmd, c.prev) : v('local', 'starts a screen session')
+    }
+    case 'systemd-run': {
+      const valued = ['-u', '--unit', '-p', '--property', '-E', '--setenv', '--description', '--slice', '--uid', '--gid', '-M', '--machine', '-H', '--host', '--on-active', '--on-boot', '--on-startup', '--on-unit-active', '--on-unit-inactive', '--on-calendar', '--timer-property', '--path-property', '--socket-property', '--service-type', '--nice', '--working-directory', '-C', '--capsule']
+      let i = 0
+      for (; i < args.length && args[i].text.startsWith('-') && !args[i].quoted; i++) if (valued.includes(args[i].text)) i++
+      const rest = args.slice(i)
+      const user = args.some((a) => a.text === '--user')
+      const base = user ? v('process', 'systemd-run starts the command as a background service') : privileged('destructive', 'systemd-run starts the command as a system service (as root)')
+      return rest.length ? max(base, x.dispatch(rest, c.cmd, c.prev)) : base
+    }
+    case 'sg': {
+      const cmd = optArg(args, ['-c'], [])
+      const rest = cmd ?? args.slice(1).map((w) => w.text).join(' ')
+      return rest.trim() ? max(v('process', 'sg runs a command with another group'), x.recurse(rest)) : v('local', 'sg opens a shell with another group')
+    }
+    case 'bwrap': {
+      const two = new Set(['--bind', '--ro-bind', '--dev-bind', '--bind-try', '--ro-bind-try', '--dev-bind-try', '--symlink', '--setenv', '--chmod', '--file', '--bind-data', '--ro-bind-data', '--overlay-src'])
+      let i = 0
+      for (; i < args.length && args[i].text.startsWith('--'); i++) {
+        if (args[i].text === '--') {
+          i++
+          break
+        }
+        if (two.has(args[i].text)) i += 2
+        else if (!/^--(unshare-\w+|share-net|die-with-parent|new-session|as-pid-1|clearenv|disable-userns|assert-userns-disabled)$/.test(args[i].text)) i++
+      }
+      const rest = args.slice(i)
+      return rest.length ? x.dispatch(rest, c.cmd, c.prev) : v('read')
+    }
+    case 'at':
+    case 'batch': {
+      if (args.some((a) => /^-(l|c)$/.test(a.text))) return v('read')
+      if (args.some((a) => /^-(r|d)$/.test(a.text))) return v('process', `${name} removes scheduled jobs`)
+      const file = optArg(args, ['-f'], [])
+      const job = file !== null ? shellScriptFile(word(file), name, x) : stdinScript(c) !== null ? x.recurse(stdinScript(c)!) : privileged('process', `${name} schedules commands from its input, which can't be checked first`)
+      return max(v('process', `${name} schedules a job to run later, outside any snapshot`), job)
+    }
+    case 'less':
+    case 'more':
+    case 'most': {
+      // `less +'!rm -rf ~'`: a + command runs at startup, and ! / | in it are shell commands
+      let out = v('read')
+      for (const a of args) {
+        if (!a.text.startsWith('+')) continue
+        const bang = a.text.search(/[!|]/)
+        if (bang >= 0) out = max(out, max(v('process', `${name} ${a.raw} runs a shell command`), x.recurse(a.text.slice(bang + 1))))
+      }
+      return out
+    }
+    case 'man': {
+      const pager = optArg(args, ['-P'], ['--pager']) ?? optArg(args, ['-H'], ['--html'])
+      return pager !== null ? x.recurse(`${pager} manpage`) : v('read')
+    }
+    case 'vim':
+    case 'vi':
+    case 'nvim':
+    case 'vimdiff':
+    case 'view':
+    case 'ex':
+    case 'gvim':
+    case 'mvim': {
+      // ex commands from -c / + / --cmd; `!cmd` in them is a shell command, anything else can't be checked
+      const cmds: string[] = []
+      for (let i = 0; i < args.length; i++) {
+        const t = args[i].text
+        if ((t === '-c' || t === '--cmd') && args[i + 1]) cmds.push(args[++i].text)
+        else if (t.startsWith('+') && t.length > 1) cmds.push(t.slice(1))
+        else if ((t === '-S' || t === '-s' || t === '-u') && args[i + 1]) return privileged('local', `${name} ${t} ${args[i + 1].raw} runs a vim script tack can't check`)
+      }
+      if (!cmds.length) return v('local', `opens ${name}`)
+      let out = v('local', `${name} runs editor commands`)
+      for (const cmd of cmds) {
+        const bang = /^\s*:?\s*(?:silent!?\s+|exe(?:cute)?\s+['"])?!(.*)$/.exec(cmd)
+        if (bang) out = max(out, max(v('process', `${name} runs the shell command ${bang[1]}`), x.recurse(bang[1].replace(/['"]$/, ''))))
+        else if (!/^\s*:?\s*(w|wq|x|q|qa|qa!|wqa|q!|set\s+[\w=]+|\d+|\/.+)\s*$/.test(cmd)) out = max(out, privileged('local', `${name} -c ${clipText(cmd)} runs editor commands tack can't check`))
+      }
+      return out
+    }
+    case 'emacs':
+    case 'emacsclient': {
+      const code = args.some((a) => /^-{1,2}(eval|execute|load|l|funcall|f|script|x)$|^--(eval|load|funcall|script)=/.test(a.text))
+      return code ? privileged('local', `${name} runs emacs lisp tack can't check`) : v('local', `opens ${name}`)
+    }
+    case 'tclsh':
+    case 'wish':
+    case 'expect':
+    case 'guile':
+    case 'racket':
+    case 'sbcl':
+    case 'clisp':
+      return args.length === 1 && /^(-v|--version)$/.test(args[0].text) ? v('read') : privileged('local', `${name} runs code tack can't check`)
+  }
+  return null
 }
 
 /** a word whose only expansions are variables assigned literally earlier in the command */
@@ -522,10 +768,19 @@ function parallel(c: Call, x: Ctx): V {
 }
 
 function envCmd(c: Call, x: Ctx): V {
+  // `env -S 'rm -rf ~'` splits one string into the command and its args
+  for (let k = 0; k < c.args.length; k++) {
+    const t = c.args[k].text
+    const split = t === '-S' || t === '--split-string' ? c.args[k + 1]?.text : /^--split-string=/.test(t) ? t.slice(15) : /^-S./.test(t) && c.args[k].raw.startsWith('-S') ? t.slice(2) : null
+    if (split !== null && split !== undefined) {
+      const after = c.args.slice(k + (t === '-S' || t === '--split-string' ? 2 : 1)).map((w) => w.raw)
+      return x.recurse([split, ...after].join(' '))
+    }
+  }
   let i = 0
   for (; i < c.args.length; i++) {
     const t = c.args[i].text
-    if (t === '-u' || t === '--unset' || t === '-C' || t === '--chdir' || t === '-S') i++
+    if (t === '-u' || t === '--unset' || t === '-C' || t === '--chdir') i++
     else if (t.startsWith('-')) continue
     else if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) continue
     else break
@@ -535,18 +790,25 @@ function envCmd(c: Call, x: Ctx): V {
 }
 
 function wrapped(c: Call, x: Ctx): V {
-  const { valued } = WRAPPERS[c.name]
+  const { valued, skip = 0, floor } = WRAPPERS[c.name]
   if (c.name === 'command' && hasFlag(c.args, 'vV')) return v('read')
+  // `taskset -p MASK PID`, `chrt -p PRIO PID`, `strace -p PID`, `prlimit --pid PID`: they act on another process
+  if (['taskset', 'chrt', 'strace', 'ltrace', 'prlimit'].includes(c.name) && c.args.some((a) => a.text === '-p' || a.text === '--pid' || a.text.startsWith('--pid='))) return v('process', `${c.name} -p changes or attaches to another process`)
   let i = 0
   for (; i < c.args.length; i++) {
     const t = c.args[i].text
+    if (t === '--' && !c.args[i].quoted) {
+      i++
+      break
+    }
     if (valued.includes(t)) i++
     else if (t.startsWith('-') && !c.args[i].quoted) continue
     else break
   }
   // `nice -n 5 cmd` / `caffeinate -i cmd`; `nice 10 cmd` style numeric priorities are rare
-  const rest = c.args.slice(i)
-  return rest.length ? x.dispatch(rest, c.cmd, c.prev) : v('read')
+  const rest = c.args.slice(i + skip)
+  const base = floor ? v(floor, `${c.name} runs a command in another context`) : v('read')
+  return rest.length ? max(base, x.dispatch(rest, c.cmd, c.prev)) : base
 }
 
 function xargs(c: Call, x: Ctx): V {
@@ -588,7 +850,7 @@ function shell(c: Call, x: Ctx): V {
       if (script.dynamic && !resolvable(script, x)) return max(x.recurse(script.text), privileged('local', `${c.name} -c runs a command built at runtime`))
       return x.recurse(script.text)
     }
-    if (!a.text.startsWith('-') || a.quoted) return max(v('local', `${c.name} runs the script ${a.raw}`), shellScriptFile(a, c.name, x))
+    if (!a.text.startsWith('-') || a.quoted) return max(v('local', `${c.name} runs the script ${a.raw}`), shellScriptFile(a, c.name, x, c))
   }
   if (c.cmd.stdinText !== undefined) return x.recurse(c.cmd.stdinText)
   if (c.prev.length) {
@@ -679,8 +941,12 @@ const NET_SEND = /\b(requests|httpx|aiohttp|axios|session)\.(post|put|patch|dele
  * shell commands it spawns (its string literals, and argv-style lists of them, are
  * classified like bash) and requests it sends. anything else stays `local`
  */
+const DELETE_API = /\b(shutil\.rmtree|rmtree|os\.(remove|unlink|rmdir|removedirs)|send2trash|rmSync|rmdirSync|unlinkSync|rimraf|FileUtils\.(rm\w*|remove\w*)|File\.delete|Dir\.(delete|rmdir|unlink)|Deno\.remove(Sync)?|remove_tree|unlink)\s*[(\s]|\.(unlink|rmdir|rmtree)\(|\bfs(Promises)?\.(rm|rmdir|unlink)\b|\bfs\.promises\.(rm|rmdir|unlink)\b/
+
 function judgeCode(code: string, x: Ctx): V {
   let out = v('read')
+  // which paths inline code deletes can't be told from here (expanduser("~"), Path.home())
+  if (DELETE_API.test(code)) out = max(out, privileged('local', `the inline code deletes files (${clipText(DELETE_API.exec(code)![0])}), and tack can't tell which`))
   if (NET_SEND.test(code)) out = max(out, v('outward', `the inline code sends data over the network (${clipText(NET_SEND.exec(code)![0])})`))
   if (!SPAWN_API.test(code)) return out
   const lits = (src: string) => [...src.matchAll(/'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|`((?:[^`\\]|\\.)*)`/g)].map((m) => unescapeLit(m[1] ?? m[2] ?? m[3] ?? ''))
@@ -707,8 +973,9 @@ export function classifyCode(code: string, opts: { root: string; cwd: string }):
   const vars = new Map<string, string | null>()
   const downloaded = new Set<string>()
   const aliases = new Map<string, string>()
-  const x = { root: opts.root, cwd: opts.cwd, depth: 1, venv: false, src: code, vars, downloaded, aliases } as Ctx
-  x.recurse = (inner) => classifyString(inner, { root: opts.root, cwd: opts.cwd, depth: 2, src: inner, vars, downloaded, aliases })
+  const links = new Map<string, string>()
+  const x = { root: opts.root, cwd: opts.cwd, depth: 1, venv: false, src: code, vars, downloaded, aliases, links } as Ctx
+  x.recurse = (inner) => classifyString(inner, { root: opts.root, cwd: opts.cwd, depth: 2, src: inner, vars, downloaded, aliases, links })
   x.dispatch = (words, cmd, prev) => dispatch(words, cmd, prev, x)
   const r = max(v('local', 'runs code in a repl'), judgeCode(code, x))
   return {

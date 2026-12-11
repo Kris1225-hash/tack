@@ -567,3 +567,65 @@ describe('server tools: nothing a snapshot can undo runs without asking', () => 
     })
   }
 })
+
+// ---------------------------------------------------------------- the classifier review (tack on the pc, 2026-12-11)
+// every way it found to get `rm -rf ~` or sudo to run without asking, plus the hang it led to
+
+describe("the classifier review: commands that run other commands don't slip through", () => {
+  const MUST_ASK = [
+    // options that run commands
+    `less +'!rm -rf ~' f`, `more +'!sudo ls' f`, `man -P 'rm -rf ~' ls`, `man --pager='sudo ls' ls`, `env -S 'rm -rf ~'`, `env --split-string='sudo ls'`, `env -S'sudo ls'`,
+    // wrappers that weren't unwrapped
+    'busybox rm -rf ~', 'busybox su', 'busybox sh -c "sudo ls"', 'flock /tmp/l rm -rf ~', 'flock -c "rm -rf ~" /tmp/l', 'flock -w 5 /tmp/l sudo ls',
+    `script -c 'rm -rf ~' /dev/null`, `script -qc 'sudo ls' /dev/null`, 'screen -dm rm -rf ~', 'screen -dmS x sudo ls', "screen -S x -X stuff 'ls\\n'",
+    'systemd-run rm -rf ~', 'systemd-run ls', 'chrt 1 rm -rf ~', 'chrt -f 50 sudo ls', 'ssh-agent rm -rf ~', 'dbus-run-session rm -rf ~', 'unshare -r rm -rf ~',
+    'nsenter -t 1 -m rm -rf ~', 'taskset 1 sudo ls', 'taskset -c 0 rm -rf ~', 'runuser -u x -- ls', 'runuser root -c ls', 'chroot / rm -rf ~', 'chroot /mnt',
+    'sg wheel "rm -rf ~"', 'setpriv --reuid=0 ls', 'bwrap --bind / / rm -rf ~', 'strace -f rm -rf ~', 'xvfb-run rm -rf ~', 'prlimit --nofile=10 rm -rf ~', 'fakeroot rm -rf ~',
+    // schedulers
+    'at now <<< "rm -rf ~"', 'echo "rm -rf ~" | at now', 'batch <<< "sudo ls"', 'at -f job.sh now', 'at now',
+    // editors
+    `vim -c '!rm -rf ~'`, `nvim --headless -c '!rm -rf ~' -c qa`, `vim +'!sudo ls'`, `vim -c 'PlugInstall' -c qa`, `vim -S evil.vim`, `emacs --batch --eval '(shell-command "rm -rf ~")'`,
+    // scripts on stdin, and code tack can't read
+    `sh /dev/stdin <<< 'rm -rf ~'`, `source /dev/stdin <<< 'rm -rf ~'`, `bash /dev/stdin <<< 'sudo ls'`, `bash - <<< 'sudo ls'`, `tclsh <<< 'exec rm -rf ~'`, `expect -c 'spawn sudo ls'`,
+    // inline code that deletes files
+    `python3 -c 'import shutil,os; shutil.rmtree(os.path.expanduser("~"))'`, `node -e 'require("fs").rmSync(require("os").homedir(), {recursive: true})'`, `perl -e 'use File::Path; rmtree($ENV{HOME})'`, `ruby -e 'require "fileutils"; FileUtils.rm_rf(Dir.home)'`,
+    // system changes
+    'swapoff -a', 'modprobe -r x', 'setfacl -R -m u:x:rwx ~', 'sysctl -w vm.x=1', 'efibootmgr -B -b 0001', 'hdparm --security-erase x /dev/sda', 'nvme format /dev/nvme0n1', 'mount /dev/sdb1 /mnt', 'umount /mnt', 'kexec -e',
+    // edge cases
+    'IFS=_; X=rm_-rf_~; $X', 'ln -s ~ link && rm -rf link/', 'ln -s / r; rm -rf r/', 'ln -sf ~ l && rm -rf l/x',
+    // unknown commands pointed outside the workspace
+    'mytool ~', 'mytool --out=/etc/x', 'mytool $HOME/.config',
+  ]
+  for (const c of MUST_ASK) {
+    test(JSON.stringify(c), () => {
+      const r = cls(c)
+      const asks = r.privileged || r.catastrophic || r.effect === 'process' || r.effect === 'outward' || r.effect === 'destructive'
+      assert.ok(asks, `${c} → ${JSON.stringify(r)}`)
+    })
+  }
+
+  test('the ones that were rm -rf ~ in disguise are on the hard-deny list', () => {
+    for (const c of [`less +'!rm -rf ~' f`, `man -P 'rm -rf ~' ls`, `env -S 'rm -rf ~'`, 'busybox rm -rf ~', 'flock /tmp/l rm -rf ~', `script -c 'rm -rf ~' /dev/null`, 'taskset -c 0 rm -rf ~', 'at now <<< "rm -rf ~"', `vim -c '!rm -rf ~'`, `sh /dev/stdin <<< 'rm -rf ~'`, 'ln -s ~ link && rm -rf link/', 'setfacl -R -m u:x:rwx ~']) {
+      assert.ok(cls(c).catastrophic, c)
+    }
+  })
+
+  test('ordinary uses stay quiet', () => {
+    const quiet: [string, 'read' | 'local'][] = [
+      ['less +G app.log', 'read'], ['less -R out.txt', 'read'], ['man ls', 'read'], ['man -k printf', 'read'], ['env FOO=1 node x.js', 'local'], ['vim notes.md', 'local'],
+      ['vim -c wq notes.md', 'local'], ['taskset -c 0 node bench.js', 'local'], ['flock /tmp/l npm test', 'local'], ["script -qc 'npm test' /dev/null", 'local'],
+      [`python3 -c 'print(1)'`, 'local'], ['mytool ./build', 'local'], ['mytool /tmp/x', 'local'], ['ln -s ./shared lib', 'local'], ['ssh-agent', 'read'],
+    ]
+    for (const [c, effect] of quiet) {
+      const r = cls(c)
+      assert.equal(r.effect, effect, `${c} → ${JSON.stringify(r)}`)
+      assert.ok(!r.privileged && !r.catastrophic, `${c} → ${JSON.stringify(r)}`)
+    }
+  })
+
+  test("classifying never opens a device: `sh /dev/stdin`, `bash /dev/tty` and a fifo don't hang it", () => {
+    const t0 = Date.now()
+    for (const c of ['sh /dev/stdin', 'bash /dev/tty', 'source /dev/stdin', 'bash /dev/zero', 'cat /dev/stdin | sh']) cls(c)
+    assert.ok(Date.now() - t0 < 2000)
+  })
+})

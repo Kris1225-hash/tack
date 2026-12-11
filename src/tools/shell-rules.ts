@@ -36,6 +36,8 @@ export interface Ctx {
   scratch?: string
   /** aliases defined earlier in this command (`alias s=sudo; s …`) */
   aliases: Map<string, string>
+  /** symlinks made earlier in this command (`ln -s ~ l && rm -rf l/`): link path → where it points */
+  links: Map<string, string>
   /** classify a nested command string (bash -c, eval, $(..)) */
   recurse(src: string): V
   /** classify a word list as one simple command (find -exec, xargs, wrappers) */
@@ -222,8 +224,16 @@ export type Touch = 'write' | 'remove' | 'remove-tree' | 'chmod-tree' | 'truncat
  * the effect of one command touching one path. `label` names the command and path,
  * e.g. "rm -rf ~/foo", and starts every reason
  */
+/** a path through a symlink this same command made earlier: they don't exist yet, so the disk can't say */
+export function followLinks(abs: string, x: Ctx): string {
+  for (const [link, target] of x.links) if (abs === link || abs.startsWith(link + '/')) return target + abs.slice(link.length)
+  return abs
+}
+
 export function touch(w: Word, x: Ctx, kind: Touch, label: string): V {
-  const lexical = resolveWord(w, x)
+  const raw = resolveWord(w, x)
+  // removing `l` removes the link itself; `l/` and `l/x` go through it
+  const lexical = raw === null ? null : kind === 'remove' || kind === 'remove-tree' ? (x.links.has(raw) && !/\/$/.test(w.text) ? raw : followLinks(raw, x)) : followLinks(raw, x)
   if (lexical === null) {
     if (kind === 'remove-tree') return v('destructive', `${label} deletes a path that isn't known until it runs`)
     return v('process', `${label} touches a path that isn't known until it runs`)
