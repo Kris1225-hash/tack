@@ -262,7 +262,6 @@ export class TerminalManager {
         'set -g history-limit 10000',
         'set -g escape-time 0',
         'set -g default-terminal tmux-256color',
-        'set -g window-size manual', // an attached client must not resize what the agent sees
         'set -g mouse off',
       ].join('\n') + '\n',
     )
@@ -313,6 +312,9 @@ export class TerminalManager {
     const { shell, cls } = this.classifyStart(command, cwd)
     await this.#tmux(['new-session', '-d', '-s', id, '-x', String(cols), '-y', String(rows), '-c', cwd, '-e', 'TACK_TERM=1', command])
     this.#started = true
+    // an attached client must not resize what the agent sees. set per session: a global
+    // `window-size manual` makes tmux 3.5a (debian 13) crash on the next new-session
+    await this.#tmux(['set-option', '-t', id, 'window-size', 'manual']).catch(() => {})
     const t: Term = { id, command, cwd, cols, rows, shell, effect: cls.effect, line: '', lineUnknown: false, started: Date.now(), lastScreen: '', root: !!cls.privileged }
     this.#terms.set(id, t)
     return t
