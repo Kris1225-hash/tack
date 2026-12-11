@@ -390,6 +390,11 @@ export interface RuntimeHandle {
   send(text: string, images?: string[]): Promise<void>
   /** steer a running turn: the text reaches the model at its next tool round. false if idle */
   interject(text: string): boolean
+  /**
+   * context the user produced themselves (a `!` shell command's output): it reaches the model
+   * with the next message, or at the next step when a turn is running. no request of its own
+   */
+  addContext(text: string): 'next_message' | 'next_step'
   /** abort the running turn (keeps the transcript valid) */
   interrupt(): void
   /** cache-safe: appended as a per-message effort change, not a top-level edit */

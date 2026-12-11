@@ -890,3 +890,50 @@ describe('the pulse (sign of life while the model thinks or a tool runs)', () =>
     assert.equal(s.statuses.length, before, 'nothing once the turn is over')
   })
 })
+
+describe('the / menu and ! shell mode', async () => {
+  const { slashMenu, menuKey, shellContext } = await import('../src/ui/menu.ts')
+  const plain = createTheme(false, false)
+
+  test('/ lists every command; typing filters; paths and // are not menus', () => {
+    const all = slashMenu('/', 0, plain, 100)
+    assert.ok(all.items.length >= 10)
+    assert.match(all.lines![0], /^▸ \/help/)
+    const mo = slashMenu('/mo', 0, plain, 100)
+    assert.deepEqual(mo.items.map((c) => c.name), ['model', 'mode'])
+    assert.match(slashMenu('/mo', 1, plain, 100).lines![1], /^▸ \/mode/)
+    assert.equal(slashMenu('/Users/kris/x.png', 0, plain, 100).lines, null)
+    assert.equal(slashMenu('//literal', 0, plain, 100).lines, null)
+    assert.equal(slashMenu('/zzz', 0, plain, 100).lines, null)
+    assert.equal(slashMenu('hello', 0, plain, 100).lines, null)
+  })
+
+  test('after the command name it shows the arguments; while busy only safe commands show', () => {
+    assert.match(slashMenu('/effort ', 0, plain, 100).lines![0], /\/effort <low\|medium\|high\|xhigh\|max>/)
+    assert.ok(!slashMenu('/', 0, plain, 100, { busy: true }).items.some((c) => c.name === 'undo'))
+  })
+
+  test('keys: arrows move, esc hides, tab completes, enter runs or completes when an argument is needed', () => {
+    const items = slashMenu('/', 0, plain, 100).items
+    assert.deepEqual(menuKey('\x1b[B', items, 0), { kind: 'move', by: 1 })
+    assert.deepEqual(menuKey('\x1b[A', items, 0), { kind: 'move', by: -1 })
+    assert.deepEqual(menuKey('\x1b', items, 0), { kind: 'hide' })
+    const help = items.findIndex((c) => c.name === 'help')
+    const effort = items.findIndex((c) => c.name === 'effort')
+    assert.deepEqual(menuKey('\r', items, help), { kind: 'replace', with: '\x15/help\r' })
+    assert.deepEqual(menuKey('\r', items, effort), { kind: 'replace', with: '\x15/effort ' })
+    assert.deepEqual(menuKey('\t', items, effort), { kind: 'replace', with: '\x15/effort ' })
+    assert.equal(menuKey('a', items, 0), null, 'typing passes through')
+    assert.equal(menuKey('\x1b[B', [], 0), null, 'no menu: arrows are history again')
+  })
+
+  test('! hint, and shell output becomes capped, cleaned context', () => {
+    assert.match(slashMenu('!git status', 0, plain, 100, { root: '~/proj' }).lines![0], /runs this in your shell \(in ~\/proj\)/)
+    const ctx = shellContext('ls', '\x1b[31mred\x1b[0m\nprogress 10%\rprogress 100%\n', 0, 1234)
+    assert.match(ctx, /^<user_shell command="ls" status="exit 0 · 1.2s">\nred\nprogress 100%\n<\/user_shell>/)
+    const big = shellContext('yes', 'y\n'.repeat(20_000), null, 50)
+    assert.match(big, /status="killed/)
+    assert.match(big, /chars omitted/)
+    assert.ok(big.length < 9_000)
+  })
+})

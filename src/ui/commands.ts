@@ -112,7 +112,9 @@ export function helpLines(t: Theme): string[] {
   const w = Math.max(...rows.map((r) => r.head.length))
   return [
     ...rows.map((r) => `  ${t.accent(r.head.padEnd(w))}  ${t.dim(r.help)}`),
+    `  ${t.accent('!<command>'.padEnd(w))}  ${t.dim('run it in your shell; claude sees the output with your next message')}`,
     '',
+    t.dim('  type / for a live list of commands (↑↓ choose · tab completes · enter runs · esc hides)'),
     t.dim('  end a line with \\ to keep typing on the next one · multi-line pastes stay one message'),
     t.dim('  while the agent works, what you type reaches it at its next step · ctrl-c interrupts'),
   ]

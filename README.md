@@ -136,7 +136,7 @@ tack models [--refresh]       # what your key can use; ⚡ = fast mode
 
 flags: `-m/--model`, `-e/--effort low|medium|high|xhigh|max`, `--mode plan|ask|auto|review|trusted|yolo`, `--plan`, `--review`, `--yolo`, `--fast`, `--display updates|summarized|omitted`, `--budget <tokens>` (task budgets beta), `--no-web`, `--no-mcp`, `--strict`.
 
-in the repl: type while claude works and your message reaches it at its next step. `/model` (picker), `/fast`, `/effort`, `/mode`, `/undo`, `/rewind`, `/diff`, `/cost`, `/plan`, `/image <path>`, `/help`.
+in the repl: type `/` for a live list of commands (↑↓ to choose, tab completes, enter runs, esc hides). `!<command>` runs something in your own shell and claude sees its output with your next message (capped; no extra request). type while claude works and your message reaches it at its next step. `/model` (picker), `/fast`, `/effort`, `/mode`, `/undo`, `/rewind`, `/diff`, `/cost`, `/plan`, `/image <path>`, `/help`.
 
 `tack -p` writes only the final answer to stdout when stdout is piped (`tack -p "…" | pbcopy`). narration and tool lines go to stderr.
 

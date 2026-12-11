@@ -26,6 +26,9 @@ import {
 import { fmtAgo, formatFileChanges, formatRestore, formatStats, homePath } from './format.ts'
 import { formatApproval, formatDetails, formatQuestion, parseApprovalAnswer, parseAskAnswer } from './prompts.ts'
 import { Renderer, type RenderSink } from './render.ts'
+import { menuKey, shellContext, slashMenu } from './menu.ts'
+import type { SlashCommand } from './commands.ts'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { GLYPH, charWidth, makeTheme, stripAnsi, truncate, type Theme } from './theme.ts'
 
 type AskResult = Awaited<ReturnType<UIBridge['ask']>>
@@ -87,6 +90,9 @@ export class Screen implements RenderSink {
   #rl: PromptLine | null = null
   #pending = ''
   #status: string | null = null
+  /** the live `/` menu (or `!` hint), drawn between the status line and the prompt */
+  #menu: string[] | null = null
+  #menuDrawn = 0
   /** should the footer be on screen */
   #footer = false
   /** is it on screen right now */
@@ -111,6 +117,7 @@ export class Screen implements RenderSink {
     if (rl === null && this.#drawn) {
       this.#drawn = false
       this.#statusDrawn = false
+      this.#menuDrawn = 0
     }
     this.#rl = rl
   }
@@ -129,6 +136,14 @@ export class Screen implements RenderSink {
     if (!this.isTTY || line === this.#status) return
     this.#status = line
     this.#schedule()
+  }
+
+  menu(lines: string[] | null): void {
+    if (!this.isTTY) return
+    const same = lines === this.#menu || (lines && this.#menu && lines.length === this.#menu.length && lines.every((l, i) => l === this.#menu![i]))
+    if (same) return
+    this.#menu = lines && lines.length ? lines : null
+    this.flush()
   }
 
   bell(): void {
@@ -157,6 +172,7 @@ export class Screen implements RenderSink {
   committed(): void {
     this.#drawn = false
     this.#statusDrawn = false
+    this.#menuDrawn = 0
     this.#col = 0
   }
 
@@ -165,9 +181,10 @@ export class Screen implements RenderSink {
    * screen first (so it lands above the echo), without the transient line
    */
   beforeCommit(): void {
-    if (!this.isTTY || (!this.#pending && !this.#statusDrawn)) return
+    if (!this.isTTY || (!this.#pending && !this.#statusDrawn && !this.#menuDrawn)) return
     const keep = this.#status
     this.#status = null
+    this.#menu = null
     this.flush()
     this.#status = keep
   }
@@ -200,6 +217,12 @@ export class Screen implements RenderSink {
         s += '\x1b[0m\r\n'
         this.#statusDrawn = true
       } else this.#statusDrawn = false
+      this.#menuDrawn = 0
+      for (const line of this.#menu ?? []) {
+        const plain = stripAnsi(line)
+        s += (plain.length > this.columns - 1 ? truncate(plain, this.columns - 1) : line) + '\x1b[0m\r\n'
+        this.#menuDrawn++
+      }
     }
     this.#out.write(s)
     if (draw) {
@@ -220,8 +243,9 @@ export class Screen implements RenderSink {
   #erase(): string {
     if (!this.#drawn || !this.#rl) return ''
     this.#drawn = false
-    const rows = this.#rl.getCursorPos().rows + (this.#statusDrawn ? 1 : 0)
+    const rows = this.#rl.getCursorPos().rows + (this.#statusDrawn ? 1 : 0) + this.#menuDrawn
     this.#statusDrawn = false
+    this.#menuDrawn = 0
     let s = '\r' + (rows > 0 ? `\x1b[${rows}A` : '')
     const c = this.#col % this.columns
     // content ended mid-row: go back up to where it stopped. (if it ended exactly at the
@@ -253,6 +277,10 @@ interface FilterHooks {
   paste(text: string): string
   /** swallow a lone ctrl-d? */
   ctrlD(): boolean
+  /** a keystroke about to reach readline: return a replacement ('' swallows it), or null to pass it on */
+  key?(seq: string): string | null
+  /** readline has seen the latest input */
+  after?(): void
 }
 
 /**
@@ -295,7 +323,9 @@ class InputFilter extends Transform {
         continue
       }
       const start = s.indexOf(PASTE_START)
-      const head = start === -1 ? s : s.slice(0, start)
+      let head = start === -1 ? s : s.slice(0, start)
+      const swap = head ? this.#hooks.key?.(head) : null
+      if (swap !== null && swap !== undefined) head = swap
       if (head === '\x04' && this.#hooks.ctrlD()) {
         // swallowed
       } else if (head) {
@@ -314,6 +344,7 @@ class InputFilter extends Transform {
     }
     if (out) this.push(out)
     cb()
+    if (this.#hooks.after) setImmediate(() => this.#hooks.after!())
   }
 }
 
@@ -372,6 +403,13 @@ class Repl implements QuestionHost {
   #unsub: () => void = () => {}
   #pulse: ReturnType<typeof setInterval> | null = null
   readonly #onSigint = () => this.#sigint()
+  // the live `/` menu
+  #menuItems: SlashCommand[] = []
+  #menuSel = 0
+  #menuFor = ''
+  #menuHiddenFor: string | null = null
+  // a running `!` command
+  #shellProc: ChildProcess | null = null
 
   constructor(rt: RuntimeHandle, ui: TerminalUI, opts: ReplOptions) {
     this.#rt = rt
@@ -430,6 +468,8 @@ class Repl implements QuestionHost {
         enter: () => this.#screen.beforeCommit(),
         paste: (text) => this.#onPaste(text),
         ctrlD: () => this.#busy || this.#active !== null || this.#cont.length > 0,
+        key: (seq) => this.#menuKey(seq),
+        after: () => this.#updateMenu(),
       })
       process.stdin.setEncoding('utf8')
       process.stdin.pipe(filter)
@@ -580,6 +620,11 @@ class Repl implements QuestionHost {
   }
 
   async #submit(text: string): Promise<void> {
+    if (!text.includes('\n') && /^\s*!/.test(text)) {
+      await this.#shell(text.trimStart().slice(1).trim())
+      this.#refreshPrompt()
+      return
+    }
     const slash = text.includes('\n') ? null : parseSlash(text)
     if (slash) {
       try {
@@ -633,8 +678,109 @@ class Repl implements QuestionHost {
     })()
   }
 
+  // ---------------------------------------------------------------- the `/` menu
+
+  /** a keystroke while the menu is open: arrows choose, tab/enter pick, esc hides */
+  #menuKey(seq: string): string | null {
+    if (this.#active || !this.#menuItems.length) return null
+    const k = menuKey(seq, this.#menuItems, this.#menuSel)
+    if (!k) return null
+    if (k.kind === 'move') {
+      const n = this.#menuItems.length
+      this.#menuSel = (((this.#menuSel + k.by) % n) + n) % n
+      return ''
+    }
+    if (k.kind === 'hide') {
+      this.#menuHiddenFor = this.#rl?.line ?? ''
+      return ''
+    }
+    this.#menuItems = []
+    this.#screen.menu(null)
+    return k.with
+  }
+
+  #updateMenu(): void {
+    if (!this.#tty || !this.#rl || this.#finished) return
+    const line = this.#active ? '' : this.#rl.line
+    if (line !== this.#menuFor) {
+      this.#menuFor = line
+      this.#menuSel = 0
+      if (this.#menuHiddenFor !== null && line !== this.#menuHiddenFor) this.#menuHiddenFor = null
+    }
+    if (this.#menuHiddenFor !== null) {
+      this.#menuItems = []
+      this.#screen.menu(null)
+      return
+    }
+    const m = slashMenu(line, this.#menuSel, this.#t, this.#screen.columns, { busy: this.#busy, root: homePath(this.#rt.root) })
+    this.#menuItems = m.items
+    this.#screen.menu(m.lines)
+  }
+
+  // ---------------------------------------------------------------- `!` shell mode
+
+  /** run a command in the user's shell; its output reaches the model with the next message */
+  async #shell(command: string): Promise<void> {
+    const t = this.#t
+    if (!command) {
+      this.#r.note('! runs a shell command here, e.g. `!git status`. claude sees the output with your next message')
+      return
+    }
+    const started = Date.now()
+    let output = ''
+    let shown = 0
+    const SHOW = 40
+    const child = spawn(process.env.SHELL || '/bin/bash', ['-c', command], {
+      cwd: this.#rt.root,
+      env: process.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
+    })
+    this.#shellProc = child
+    let partial = ''
+    const onData = (b: Buffer) => {
+      const chunk = b.toString('utf8')
+      if (output.length < 4 * 1024 * 1024) output += chunk
+      partial += chunk
+      const lines = partial.split('\n')
+      partial = lines.pop() ?? ''
+      for (const l of lines) {
+        if (shown < SHOW) this.#r.print('  ' + t.dim('│ ') + stripAnsi(l).replace(/.*\r/, ''), 'tool')
+        shown++
+      }
+    }
+    child.stdout?.on('data', onData)
+    child.stderr?.on('data', onData)
+    const code = await new Promise<number | null>((resolve) => {
+      child.on('error', (e) => {
+        output += `\n${e.message}`
+        resolve(127)
+      })
+      child.on('close', (c) => resolve(c))
+    })
+    this.#shellProc = null
+    if (partial && shown < SHOW) {
+      this.#r.print('  ' + t.dim('│ ') + stripAnsi(partial), 'tool')
+      shown++
+    }
+    if (shown > SHOW) this.#r.print('  ' + t.dim(`│ … ${shown - SHOW} more lines`), 'tool')
+    const ms = Date.now() - started
+    const where = this.#rt.addContext(shellContext(command, output, code, ms))
+    const status = code === 0 ? t.green('exit 0') : code === null ? t.yellow('stopped') : t.yellow(`exit ${code}`)
+    this.#r.print(`  ${status} ${t.dim(`· ${(ms / 1000).toFixed(1)}s · ${where === 'next_step' ? 'claude sees this at its next step' : 'claude sees this with your next message'}`)}`, 'tool')
+  }
+
   #sigint(): void {
     if (this.#finished) return
+    if (this.#shellProc) {
+      // ctrl-c stops the `!` command, not tack
+      try {
+        process.kill(-this.#shellProc.pid!, 'SIGINT')
+      } catch {
+        this.#shellProc.kill('SIGINT')
+      }
+      return
+    }
     if (this.#busy) {
       this.#cancelQuestions()
       this.#rt.interrupt()

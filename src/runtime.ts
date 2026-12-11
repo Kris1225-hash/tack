@@ -366,6 +366,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
   const sessionStartReady = checkpoints.available ? checkpoints.snapshot('session start', 0).catch(() => null) : Promise.resolve(null)
   void sessionStartReady.then((id) => (sessionStart = id))
 
+  const pendingContext: string[] = []
   const handle: RuntimeHandle = {
     config,
     sessionId,
@@ -390,6 +391,8 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
       if (agent.transcript.length === 0) {
         content.unshift({ type: 'text', text: buildPreamble({ root, cwd, scratchDir, includeGlobal: config.includeGlobalInstructions, memory: memoryDirs }) })
       }
+      // things the user ran with `!` since their last message ride along with this one
+      if (pendingContext.length) content.push({ type: 'text', text: pendingContext.splice(0).join('\n\n') })
       content.push({ type: 'text', text })
       const turn = agent.runTurn(content.length === 1 ? text : content)
       current = turn
@@ -400,6 +403,11 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
       }
     },
     interject: (text) => agent.interject(text),
+    addContext(text: string) {
+      if (agent.busy && agent.interject(text)) return 'next_step'
+      pendingContext.push(text)
+      return 'next_message'
+    },
     interrupt: () => agent.interrupt(),
     setEffort: (e: Effort) => agent.setEffort(e),
     setModel: (m: string) => agent.setModel(m),

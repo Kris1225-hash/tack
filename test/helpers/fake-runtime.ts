@@ -170,6 +170,12 @@ export class FakeRuntime implements RuntimeHandle {
     return this.modelList
   }
 
+  contexts: string[] = []
+  addContext(text: string): 'next_message' | 'next_step' {
+    this.contexts.push(text)
+    return this.busy ? 'next_step' : 'next_message'
+  }
+
   setPermissionMode(mode: PermissionMode): void {
     this.mode = mode
   }
