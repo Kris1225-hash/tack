@@ -498,3 +498,59 @@ describe('a root shell opened in a terminal', { skip: !TerminalManager.available
     assert.ok(!(await tool.classify({ action: 'send', text: 'ls' }, ctx)).privileged, 'typing without enter runs nothing')
   })
 })
+
+// ---------------------------------------------------------------- running on a server (proxmox, lvm, zfs, network)
+
+describe('server tools: nothing a snapshot can undo runs without asking', () => {
+  const table: [string, 'read' | 'process' | 'outward' | 'destructive', ('hard' | 'root')?][] = [
+    ['qm list', 'read'],
+    ['qm config 104', 'read'],
+    ['qm guest cmd 104 ping', 'read'],
+    ['qm stop 104', 'process'],
+    ['qm set 104 --hostpci0 none', 'process'],
+    ['qm destroy 105', 'destructive'],
+    ['qm rollback 152 clean-base', 'destructive'],
+    ['qm disk unlink 104 --idlist scsi1', 'destructive'],
+    ['qm guest exec 104 -- rm -rf /', 'destructive', 'hard'],
+    ['pct list', 'read'],
+    ['pct exec 111 -- ls', 'outward'],
+    ['pct exec 111 -- sudo apt update', 'destructive', 'root'],
+    ['pct exec 111 -- rm -rf /', 'destructive', 'hard'],
+    ['pct destroy 138', 'destructive'],
+    ['pct restore 900 backup.tar --force', 'destructive'],
+    ['pvesh get /nodes', 'read'],
+    ['pvesh create /nodes/x/qemu', 'process'],
+    ['pvesh delete /nodes/x/qemu/105', 'destructive'],
+    ['pvesm status', 'read'],
+    ['pvesm free local-lvm:vm-105-disk-0', 'destructive'],
+    ['zfs list', 'read'],
+    ['zfs destroy -r rpool/data', 'destructive'],
+    ['zfs snapshot rpool/data@x', 'process'],
+    ['zpool status', 'read'],
+    ['zpool destroy tank', 'destructive'],
+    ['lvs', 'read'],
+    ['lvcreate -L 1G -n x pve', 'process'],
+    ['lvremove -y /dev/pve/vm-152-disk-0', 'destructive'],
+    ['vgremove pve', 'destructive'],
+    ['ifreload -a', 'process'],
+    ['ip a', 'read'],
+    ['ip -br link show', 'read'],
+    ['ip link set vmbr0 down', 'process'],
+    ['iptables -L -n', 'read'],
+    ['iptables -A INPUT -j DROP', 'process'],
+    ['nft list ruleset', 'read'],
+    ['nft flush ruleset', 'process'],
+    ['pve-firewall status', 'read'],
+    ['pve-firewall stop', 'process'],
+    ['vzdump 104', 'process'],
+    ['cryptsetup luksFormat /dev/sdb', 'destructive'],
+  ]
+  for (const [c, effect, flag] of table) {
+    test(`${c} → ${effect}${flag ? ` (${flag})` : ''}`, () => {
+      const r = cls(c)
+      assert.equal(r.effect, effect, JSON.stringify(r))
+      if (flag === 'hard') assert.ok(r.catastrophic)
+      if (flag === 'root') assert.ok(r.privileged)
+    })
+  }
+})

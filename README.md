@@ -36,9 +36,9 @@ every tool call is classified by what it can do, not by which tool it is:
 |---|---|---|
 | `read` | read, grep, `git log`, `ls` | runs, in parallel |
 | `local` | edits, builds, tests, `git commit`, `rm` inside the workspace | runs, after a snapshot |
-| `process` | global installs, `kill`, `launchctl`, writing outside the workspace | asks |
-| `outward` | `git push`, `gh pr create`, `npm publish`, `curl -X POST`, ssh, deploys | asks |
-| `destructive` | `rm -rf ~/x`, force-push, `git clean -fdx` | always asks (except `yolo`) |
+| `process` | global installs, `kill`, `launchctl`, writing outside the workspace, `qm stop`, `ifreload`, `iptables -A` | asks |
+| `outward` | `git push`, `gh pr create`, `npm publish`, `curl -X POST`, ssh, `pct exec`, deploys | asks |
+| `destructive` | `rm -rf ~/x`, force-push, `git clean -fdx`, `qm destroy`, `zfs destroy`, `lvremove` | always asks (except `yolo`) |
 
 `local` can run freely because tack snapshots the **whole working tree** into a shadow git repo before anything with effects runs. that includes changes made through the shell, which many harnesses miss. your real repo, index and refs are never touched. `/undo` rolls back the last turn, `/rewind` jumps to any checkpoint, and every restore is itself undoable.
 
@@ -203,7 +203,8 @@ src/
   policy.ts       effect × mode × rules -> allow / ask / deny
   reviewer.ts     the reviewer model (sonnet 5.5): schema-enforced allow/deny + reason
   models.ts       model discovery + fast-mode probing, cached per credential
-  shellclass.ts   classifies shell commands by effect (+ tools/shell-guard.ts: root and the hard-deny list)
+  shellclass.ts   classifies shell commands by effect (+ tools/shell-guard.ts: root and the hard-deny list,
+                  tools/shell-rules-host.ts: proxmox, lvm, zfs, network)
   mcp.ts          stdio mcp client -> deferred tools
   tools/          fs (read/edit/write), shell (bash/job), term (tmux ptys), code + lsp (language servers),
                   browser + chrome + page-filter (cdp, the injection filter), app + ax-helper.swift (xcode, simulators,

@@ -10,6 +10,7 @@ import { parseShell } from './tools/shell-parse.ts'
 import type { SimpleCommand, Word } from './tools/shell-parse.ts'
 import * as N from './tools/shell-rules-net.ts'
 import * as R from './tools/shell-rules.ts'
+import { RULES_HOST } from './tools/shell-rules-host.ts'
 import { carry, hasFlag, isFlag, notable, itemUnder, max, positionals, privileged, realOf, render, resolveWord, touch, v, word, catastrophic } from './tools/shell-rules.ts'
 import { ROOT_RUNNERS, forkBomb, hardDeny, rootTarget } from './tools/shell-guard.ts'
 import { readFileSync, statSync } from 'node:fs'
@@ -142,6 +143,7 @@ const RULES: Record<string, Rule> = {
   aws: N.aws, gcloud: N.cloudCli, az: N.cloudCli, gsutil: N.cloudCli,
 }
 for (const d of DEPLOY) RULES[d] = N.deployCli
+for (const [k, r] of Object.entries(RULES_HOST)) RULES[k] ??= r
 for (const d of DB) RULES[d] = N.dbClient
 
 const KEYWORDS = new Set(['{', '}', '!', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'esac', 'time'])
