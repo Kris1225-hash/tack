@@ -341,6 +341,17 @@ export class TerminalManager {
     if (keys.length) await this.#tmux(['send-keys', '-t', id, ...keys])
   }
 
+  /** text then keys, `times` over, in ONE tmux invocation (commands chained with ";") */
+  async sendBatch(id: string, text: string, keys: string[], times = 1): Promise<void> {
+    const once: string[] = []
+    if (text) once.push('send-keys', '-t', id, '-l', text)
+    if (keys.length) once.push(...(once.length ? [';'] : []), 'send-keys', '-t', id, ...keys)
+    if (!once.length) return
+    const args: string[] = []
+    for (let n = 0; n < times; n++) args.push(...(n ? [';'] : []), ...once)
+    await this.#tmux(args)
+  }
+
   async kill(id: string): Promise<void> {
     await this.#tmux(['kill-session', '-t', id]).catch(() => {})
     this.#terms.delete(id)
@@ -571,11 +582,15 @@ Screens come back as numbered rows; highlighted text (reverse video, background 
             const repeat = Math.max(1, Math.min(500, i.repeat ?? 1))
             const gap = Math.max(0, Math.min(5000, i.interval_ms ?? 50))
             if (repeat * gap > 60_000) return err(`repeat × interval_ms is ${((repeat * gap) / 1000).toFixed(0)}s; the cap is 60s.`, 'use fewer repeats or a shorter interval, or split it across calls.')
+            // one tmux call per press (or one for all of them when there's no interval)
+            const batched = gap === 0 ? repeat : 1
+            if (batched > 1) await tm.sendBatch(t.id, i.text ?? '', keys, batched)
             for (let n = 0; n < repeat; n++) {
               if (ctx.signal.aborted) break
-              if (n > 0 && gap) await sleep(gap)
-              await tm.sendText(t.id, i.text ?? '')
-              await tm.sendKeys(t.id, keys)
+              if (batched === 1) {
+                if (n > 0 && gap) await sleep(gap)
+                await tm.sendBatch(t.id, i.text ?? '', keys)
+              }
               // track the pending line so the next enter is classified with all of it
               const { after } = replayLine({ line: t.line, unknown: t.lineUnknown }, i.text ?? '', keys)
               t.line = after.line

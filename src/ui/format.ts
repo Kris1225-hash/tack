@@ -132,7 +132,9 @@ export function toolHint(ev: { name: string; result: ToolResult; ms: number }, t
     const head = /^\[term (t\d+) · .*? · \d+x\d+ · (running|exited -?\d+|exited \?)(?: · cursor row \d+ col \d+)?(?: · (.+?))?\]/.exec(text)
     if (head) {
       const state = head[2].startsWith('exited') ? t.yellow(head[2]) : t.dim(head[2])
-      const extra = head[3] ? t.dim(` · ${truncate(head[3], Math.max(12, room - 30))}`) : ''
+      // the header note is written for the model; the ui only needs the gist
+      const note = head[3]?.replace(/still changing after [\d.]+s \(animated\?\)[^·]*/, 'animated').replace(/\s*·\s*$/, '')
+      const extra = note ? t.dim(` · ${truncate(note, Math.max(12, room - 30))}`) : ''
       return { glyph: t.green(GLYPH.ok), text: `${t.dim(head[1])} ${state}${extra}${slow}`, body: [] }
     }
   }
