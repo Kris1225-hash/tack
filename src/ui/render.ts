@@ -77,32 +77,35 @@ export class Renderer {
 
   #busySince: number | null = null
   #lastEvent = 0
-  /** a status line this renderer set for a reason (tool input streaming), which the pulse leaves alone */
-  #ownStatus = false
+  /** a tool call being written right now (its input streams or arrives in one burst at the end) */
+  #composing: { name: string; agentId: string; since: number; bytes: number } | null = null
   #pulseShown = false
   #running = new Map<string, { name: string; summary: string; since: number }>()
 
   /** call every ~250ms. paused: an approval or question owns the prompt */
   tick(now = Date.now(), paused = false): void {
-    if (this.#busySince === null || paused || this.#ownStatus) {
-      if (this.#pulseShown && (paused || this.#busySince === null)) {
+    if ((this.#busySince === null && !this.#composing) || paused) {
+      if (this.#pulseShown) {
         this.#pulseShown = false
         this.#status(null)
       }
       return
     }
-    if (now - this.#lastEvent < 900 && !this.#pulseShown) return
+    if (now - this.#lastEvent < 900 && !this.#pulseShown && !this.#composing) return
     const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
     const frame = frames[Math.floor(now / 100) % frames.length]
     const t = this.#t
     let line: string
     const tools = [...this.#running.values()]
-    if (tools.length) {
+    if (this.#composing) {
+      const c = this.#composing
+      line = this.#prefix(c.agentId) + `${t.accent(frame)} ${t.dim(`${verb(c.name)}…${c.bytes ? ` ${fmtBytes(c.bytes)}` : ''} · ${fmtSecs(now - c.since)}`)}`
+    } else if (tools.length) {
       const oldest = tools.reduce((a, b) => (a.since < b.since ? a : b))
       const what = tools.length === 1 ? truncate(oldest.summary, Math.max(20, this.width - 40)) : `${tools.length} tools (${[...new Set(tools.map((x) => x.name))].join(', ')})`
       line = `${t.accent(frame)} ${t.dim(`running ${what} · ${fmtSecs(now - oldest.since)}`)}`
     } else {
-      line = `${t.accent(frame)} ${t.dim(`thinking · ${fmtSecs(now - this.#lastEvent)}`)}${t.dim(` · turn ${fmtSecs(now - this.#busySince)} · ctrl-c interrupts`)}`
+      line = `${t.accent(frame)} ${t.dim(`thinking · ${fmtSecs(now - this.#lastEvent)}`)}${t.dim(` · turn ${fmtSecs(now - (this.#busySince ?? now))} · ctrl-c interrupts`)}`
     }
     this.#pulseShown = true
     this.#status(line)
@@ -118,12 +121,17 @@ export class Renderer {
     }
     if (ev.type === 'tool_start') this.#running.set(ev.id, { name: ev.name, summary: ev.summary || ev.name, since: Date.now() })
     if (ev.type === 'tool_end') this.#running.delete(ev.id)
-    // anything that prints replaces the pulse; tool_input sets its own status below
-    if (this.#pulseShown && ev.type !== 'usage') {
+    if (ev.type === 'tool_input') {
+      const c = this.#composing
+      this.#composing = c && c.name === ev.name && c.agentId === ev.agentId ? { ...c, bytes: ev.bytes } : { name: ev.name, agentId: ev.agentId, since: Date.now(), bytes: ev.bytes }
+    } else if (ev.type === 'tool_start' || ev.type === 'turn_end' || ev.type === 'text') {
+      this.#composing = null
+    }
+    // anything that prints replaces the pulse
+    if (this.#pulseShown && ev.type !== 'usage' && ev.type !== 'tool_input') {
       this.#pulseShown = false
       this.#status(null)
     }
-    this.#ownStatus = ev.type === 'tool_input'
     switch (ev.type) {
       case 'turn_start':
         if (main) {
@@ -141,7 +149,7 @@ export class Renderer {
         if (main) this.#endBlocks()
         return
       case 'tool_input':
-        this.#status(this.#prefix(ev.agentId) + this.#t.dim(`${verb(ev.name)}… ${fmtBytes(ev.bytes)}`))
+        this.tick(Date.now())
         return
       case 'tool_start':
         return this.#toolStart(ev)

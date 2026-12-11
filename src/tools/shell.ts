@@ -656,7 +656,7 @@ export function shellTools(pm: ProcessManager): ToolSpec[] {
     },
     async classify(input, ctx) {
       const cwd = input.cwd ? resolvePath(ctx.root, input.cwd) : pm.cwdFor(ctx.agentId)
-      const cls = classifyCommand(input.command, { root: ctx.root, cwd })
+      const cls = classifyCommand(input.command, { root: ctx.root, cwd, scratch: ctx.scratchDir })
       // `local` is only free because a checkpoint can undo it. writes/deletes of files the
       // snapshot doesn't hold (gitignored .env, files over the size cap) can't be undone
       if (cls.effect === 'local' && cls.paths?.length) {

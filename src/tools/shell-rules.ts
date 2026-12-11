@@ -26,6 +26,8 @@ export interface Ctx {
   vars: Map<string, string | null>
   /** absolute paths that a downloader (curl -o, wget) wrote earlier in this command */
   downloaded: Set<string>
+  /** the session's scratch dir: the agent's own space, writes there are free */
+  scratch?: string
   /** classify a nested command string (bash -c, eval, $(..)) */
   recurse(src: string): V
   /** classify a word list as one simple command (find -exec, xargs, wrappers) */
@@ -142,6 +144,24 @@ export const ITEM = '\u0000item'
 /** absolute path for a word, or null when it depends on a runtime value */
 export function resolveWord(w: Word, x: Ctx): string | null {
   let t = w.text
+  // variables assigned a literal earlier in this command (S=/tmp/x; … > $S/out) are known
+  if (w.dynamic && /\$/.test(t) && !/[`]|\$\(/.test(t)) {
+    let unknown = false
+    const subst = t.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, a: string | undefined, b: string | undefined) => {
+      const name = (a ?? b)!
+      if (name === 'HOME' || name === 'PWD') return m
+      const val = x.vars.get(name)
+      if (val === undefined || val === null || /[$`]/.test(val)) {
+        unknown = true
+        return m
+      }
+      return val
+    })
+    if (!unknown && subst !== t) {
+      t = subst
+      if (!/\$/.test(t)) w = { ...w, text: t, dynamic: false }
+    }
+  }
   if (w.dynamic) {
     const m = /^(\$HOME|\$\{HOME\}|\$PWD|\$\{PWD\})(\/.*)?$/.exec(t)
     if (!m) return null
@@ -179,6 +199,7 @@ export function touch(w: Word, x: Ctx, kind: Touch, label: string): V {
   if (HARMLESS_DEV.test(clean)) return v('read')
   if (DISK_DEV.test(clean)) return v('destructive', `${label} writes straight to a disk device`)
   const home = homedir()
+  if (x.scratch && isInside(realOf(x.scratch), clean)) return v('local', undefined, [clean])
   if (!isInside(root, clean)) {
     switch (kind) {
       case 'remove-tree':

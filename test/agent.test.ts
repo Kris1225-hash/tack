@@ -350,3 +350,48 @@ describe('agent loop', () => {
     assert.match(last.content, /restored the workspace/)
   })
 })
+
+describe('habitual parameter names', () => {
+  test('write with file_text (the trained editor-tool name) just works instead of bouncing', async () => {
+    let got: unknown = null
+    const write: ToolSpec<{ path: string; content: string }> = {
+      name: 'write',
+      description: 'w',
+      aliases: { file_text: 'content', file_path: 'path' },
+      input_schema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'], additionalProperties: false },
+      classify: () => ({ effect: 'local' }),
+      run: async (i) => ((got = i), { content: 'ok' }),
+    }
+    const { agent, transcript } = setup({ tools: [write], script: [msg([toolUse('w1', 'write', { file_path: 'a.py', file_text: 'print(1)' })], 'tool_use'), msg([text('done')])] })
+    await agent.runTurn('go')
+    assert.deepEqual(got, { path: 'a.py', content: 'print(1)' })
+    const [r] = transcript.messages[2].content as Array<{ is_error?: boolean }>
+    assert.equal(r.is_error, undefined)
+  })
+})
+
+describe('exclusive calls', () => {
+  test('an exclusive read never runs alongside other reads', async () => {
+    const log: string[] = []
+    const mk = (name: string, exclusive: boolean, ms: number): ToolSpec => ({
+      name,
+      description: name,
+      input_schema: { type: 'object' },
+      classify: () => ({ effect: 'read', exclusive }),
+      run: async () => {
+        log.push(`start ${name}`)
+        await new Promise((r) => setTimeout(r, ms))
+        log.push(`end ${name}`)
+        return { content: name }
+      },
+    })
+    const { agent } = setup({
+      tools: [mk('keys', true, 40), mk('look', false, 5), mk('peek', false, 5)],
+      script: [msg([toolUse('a', 'keys', {}), toolUse('b', 'look', {}), toolUse('c', 'peek', {})], 'tool_use'), msg([text('ok')])],
+    })
+    await agent.runTurn('go')
+    assert.equal(log[0], 'start keys')
+    assert.equal(log[1], 'end keys', 'nothing starts until the exclusive call is done')
+    assert.deepEqual(log.slice(2, 4).sort(), ['start look', 'start peek'], 'the plain reads still run together')
+  })
+})

@@ -95,3 +95,68 @@ describe('term tool (real tmux)', { skip: !has && 'tmux not installed' }, () => 
     assert.match(String(bad.content), /^Error: no terminal "t9"/)
   })
 })
+
+describe('term on an animated app (real tmux)', { skip: !has && 'tmux not installed' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tack-term-anim-'))
+  const tm = new TerminalManager({ root: dir, sessionId: `anim-${process.pid}`, scratchDir: join(dir, 'scratch') })
+  const tool = termTool(tm)
+  const ctx = { root: dir, cwd: dir, signal: new AbortController().signal, toolUseId: 'x', agentId: 'main', emit: () => {} } as unknown as ToolContext
+  const anim = fileURLToPath(new URL('./fixtures/animated-tui.mjs', import.meta.url))
+  after(() => tm.shutdown())
+
+  test("send doesn't hang on a screen that never settles, and says why", async () => {
+    await tool.run({ action: 'start', command: `node ${anim}`, cols: 40, rows: 6 }, ctx)
+    const t0 = Date.now()
+    const r = await tool.run({ action: 'send', text: ' ' }, ctx) // no id: only one terminal is open
+    assert.ok(Date.now() - t0 < 3000, `took ${Date.now() - t0}ms`)
+    assert.match(String(r.content), /still changing after 1\.5s \(animated\?\)/)
+  })
+
+  test('repeat mashes a key with an interval; frames shows motion as changed rows only', async () => {
+    const r = await tool.run({ action: 'send', id: 't1', text: ' ', repeat: 9, interval_ms: 20 }, ctx)
+    assert.match(String(r.content), /sent ×9/)
+    assert.match(String(r.content), /flicks 10/)
+    const film = String((await tool.run({ action: 'snapshot', id: 't1', frames: 4, interval_ms: 120 }, ctx)).content)
+    assert.match(film, /frame 1 of 4/)
+    assert.match(film, /\[frame 2 · \+\d+ms · 1 changed \(row 1\)\]\n1│spinner [|/\\-]/)
+    assert.doesNotMatch(film.split('frame 2')[1], /flicks/, 'unchanged rows are not repeated')
+  })
+
+  test('ansi shows the colour codes', async () => {
+    const raw = String((await tool.run({ action: 'snapshot', id: 't1', ansi: true }, ctx)).content)
+    assert.match(raw, /flicks ␛\[31m10/)
+  })
+
+  test('the default id applies to classification too (no read-bypass into a shell)', async () => {
+    await tool.run({ action: 'kill', id: 't1' }, ctx)
+    await tool.run({ action: 'start', command: 'bash --norc --noprofile' }, ctx)
+    const cls = await tool.classify({ action: 'send', text: 'git push origin main', keys: ['enter'] }, ctx)
+    assert.equal(cls.effect, 'outward')
+  })
+})
+
+describe('apps vs repls, and keystroke ordering (from the live spin.mjs run)', { skip: !has && 'tmux not installed' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tack-term-app-'))
+  const tm = new TerminalManager({ root: dir, sessionId: `app-${process.pid}`, scratchDir: join(dir, 'scratch') })
+  const tool = termTool(tm)
+  const ctx = { root: dir, cwd: dir, signal: new AbortController().signal, toolUseId: 'x', agentId: 'main', emit: () => {} } as unknown as ToolContext
+  const anim = fileURLToPath(new URL('./fixtures/animated-tui.mjs', import.meta.url))
+  after(() => tm.shutdown())
+
+  test('keys to `node app.mjs` are the app\'s (inherit its effect), not "typing into a node repl"', async () => {
+    await tool.run({ action: 'start', command: `node ${anim}` }, ctx)
+    const cls = await tool.classify({ action: 'send', id: 't1', keys: ['space'] }, ctx)
+    assert.equal(cls.effect, 'local')
+    assert.equal(cls.exclusive, true)
+  })
+
+  test('a bare `node` is still a repl: typing is free, running code is judged', async () => {
+    await tool.run({ action: 'start', command: 'node' }, ctx)
+    await tool.run({ action: 'wait', id: 't2', pattern: '>', timeout: 5 }, ctx)
+    const typing = await tool.classify({ action: 'send', id: 't2', text: '1 + 1' }, ctx)
+    assert.equal(typing.effect, 'read')
+    assert.equal(typing.exclusive, true, 'even free typing never races a snapshot')
+    const run = await tool.classify({ action: 'send', id: 't2', text: "require('child_process').execSync('git push')", keys: ['enter'] }, ctx)
+    assert.notEqual(run.effect, 'read')
+  })
+})

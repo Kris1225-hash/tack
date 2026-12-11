@@ -342,7 +342,8 @@ describe('renderer', () => {
     const r = new Renderer(s, color)
     r.handle(main({ type: 'tool_input', id: 'w', name: 'write', bytes: 4300 }))
     r.handle(main({ type: 'tool_start', id: 'w', name: 'write', summary: 'write src/foo.ts', input: {} }))
-    assert.deepEqual(s.statuses, ['writing… 4.2kb', null])
+    assert.match(s.statuses[0] ?? '', /^. writing… 4\.2kb · 0s$/)
+    assert.equal(s.statuses.at(-1), null)
     assert.equal(s.text, '● write src/foo.ts')
   })
 
@@ -352,7 +353,7 @@ describe('renderer', () => {
     r.handle(main({ type: 'tool_input', id: 'w', name: 'edit', bytes: 900 }))
     r.handle(main({ type: 'tool_input', id: 'w', name: 'edit', bytes: 2048 }))
     r.handle(main({ type: 'tool_start', id: 'w', name: 'edit', summary: 'edit a.ts', input: {} }))
-    assert.match(tty.raw, /^\r\x1b\[2K.*editing… 900b.*\r\x1b\[2K.*editing… 2\.0kb.*\r\x1b\[2K.*●.* edit a\.ts$/s)
+    assert.match(tty.raw, /^\r\x1b\[2K.*editing… 900b · 0s.*\r\x1b\[2K.*editing… 2\.0kb · 0s.*\r\x1b\[2K.*●.* edit a\.ts$/s)
     const pipe = render([main({ type: 'tool_input', id: 'w', name: 'edit', bytes: 900 })])
     assert.equal(pipe.raw, '')
   })

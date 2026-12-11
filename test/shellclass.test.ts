@@ -319,3 +319,27 @@ describe('parseShell', () => {
     assert.equal(p.commands.length, 2)
   })
 })
+
+describe('from the first real session (2026-12-11)', () => {
+  const root = '/Users/me/proj'
+  const scratch = '/Users/me/.local/share/tack/scratch/s1'
+  const c = (cmd: string) => classifyCommand(cmd, { root, cwd: root, scratch })
+  test('a variable assigned a literal earlier resolves in paths (and never loosens anything)', () => {
+    assert.equal(c(`S=${scratch}\ntmux capture-pane -t fg -p > $S/hi1.txt`).effect, 'local')
+    assert.equal(c('S=out; echo hi > $S/a.txt').effect, 'local')
+    assert.equal(c('S=/etc; echo hi > $S/hosts').effect, 'process')
+    assert.equal(c('echo hi > $UNKNOWN/a.txt').effect, 'process')
+    assert.equal(c('S=$(pwd); echo hi > $S/a.txt').effect, 'process')
+  })
+  test('the session scratch dir is the agent\'s own space', () => {
+    assert.equal(c(`echo hi > ${scratch}/notes.txt`).effect, 'local')
+    assert.equal(c(`echo hi > ${scratch}-other/notes.txt`).effect, 'process')
+  })
+  test("tmux on the user's server asks; looking is free", () => {
+    assert.equal(c('tmux kill-session -t fg').effect, 'process')
+    assert.equal(c('tmux new-session -d -s fg "python3 x.py"').effect, 'process')
+    assert.equal(c('tmux send-keys -t fg Space').effect, 'process')
+    assert.equal(c('tmux ls').effect, 'read')
+    assert.equal(c('tmux capture-pane -t fg -p').effect, 'read')
+  })
+})

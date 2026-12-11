@@ -57,6 +57,9 @@ const SNIPPET_REGION_CAP = 60
 async function classifyWrite(path: string, ctx: ToolContext): Promise<Classification> {
   const abs = canonicalPath(ctx.root, path)
   const shown = displayPath(ctx.root, abs)
+  // the session scratch dir is the agent's own space (named in its environment block)
+  const scratch = ctx.scratchDir ? canonicalPath(ctx.root, ctx.scratchDir) : null
+  if (scratch && isInside(scratch, abs)) return { effect: 'local', paths: [abs] }
   if (!isInside(ctx.root, abs)) return { effect: 'process', reason: `writes ${shown}, outside the workspace (not covered by undo)`, paths: [abs] }
   if (relative(ctx.root, abs).split(sep).some((seg) => seg.toLowerCase() === '.git')) {
     return { effect: 'process', reason: `writes ${shown}, inside .git: hooks and config there run later and aren't covered by undo`, paths: [abs] }
@@ -114,6 +117,7 @@ export function editTool(): ToolSpec<EditInput> {
   const failures = new Map<string, number>()
   return {
     name: 'edit',
+    aliases: { file_path: 'path', old_str: 'old_string', new_str: 'new_string' },
     description:
       'Change an existing file by exact string replacement. Pass edits: [{old_string, new_string, replace_all?}]; they apply in order (each sees the result of the previous) and all-or-nothing, with one write at the end. ' +
       'old_string must match the file exactly, whitespace included, and in one place unless replace_all is set. Small slips (pasted line-number prefixes, trailing whitespace, different indentation) are forgiven when the loose match is unique, and the result says which fix was used; if the file changed since you last read it, only exact matches are accepted. ' +
@@ -130,7 +134,9 @@ export function editTool(): ToolSpec<EditInput> {
       required: ['path'],
       additionalProperties: false,
     },
-    eagerInput: true,
+    // no eager input streaming: with it the api stops validating tool json, and long code
+    // bodies full of quotes are where malformed json happens. the ui shows "editing… 12s" instead
+    eagerInput: false,
     classify: (input, ctx) => classifyAndRemember(input, ctx),
     summarize(input) {
       const n = input.edits?.length ?? 1
@@ -731,6 +737,7 @@ function jsonNote(abs: string, before: string | null, after: string): string | n
 export function writeTool(): ToolSpec<WriteInput> {
   return {
     name: 'write',
+    aliases: { file_text: 'content', contents: 'content', file_path: 'path' },
     description:
       'Create a file, or replace a whole file\'s contents. Parent directories are created. To change part of an existing file, use edit. ' +
       'Overwriting a non-empty file requires that you have seen its current contents (read or wrote it in this session, and it hasn\'t changed since); otherwise the call is refused so you can\'t discard work you haven\'t seen.',
@@ -743,7 +750,9 @@ export function writeTool(): ToolSpec<WriteInput> {
       required: ['path', 'content'],
       additionalProperties: false,
     },
-    eagerInput: true,
+    // no eager input streaming: with it the api stops validating tool json, and long code
+    // bodies full of quotes are where malformed json happens. the ui shows "editing… 12s" instead
+    eagerInput: false,
     classify: (input, ctx) => classifyAndRemember(input, ctx),
     summarize: (input) => `write ${shortInputPath(input.path)}`,
     run: async (input, ctx) => (await stillLocal(input, ctx)) ?? runWrite(input, ctx),

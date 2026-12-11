@@ -57,6 +57,11 @@ export interface Classification {
   reason?: string
   /** absolute paths the call will write (if known); used for checkpoint scoping + receipts */
   paths?: string[]
+  /**
+   * run alone and in order even when the effect is `read` (permission-wise free, but it changes
+   * what a parallel call would observe: keystrokes vs a snapshot of the same terminal)
+   */
+  exclusive?: boolean
 }
 
 export type PermissionMode =
@@ -142,6 +147,12 @@ export interface ToolSpec<I = any> {
   definition?: BetaToolUnion
   /** hide the schema until tool search surfaces it (mcp tools) */
   deferLoading?: boolean
+  /**
+   * parameter names the model may reach for out of habit, mapped to ours. claude is trained on
+   * anthropic's own editor tool (`file_text`, `old_str`, …); accepting those beats bouncing a
+   * whole file body over a name
+   */
+  aliases?: Record<string, string>
 }
 
 // ---------------------------------------------------------------- services

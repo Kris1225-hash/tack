@@ -78,14 +78,16 @@ const BACKENDS: Array<[string, FsToolOptions]> = [
 
 // ---------------------------------------------------------------- tool list
 
-test('fsTools returns read, glob, grep, edit, write in order, edit/write stream input', () => {
+test('fsTools returns read, glob, grep, edit, write in order; edit/write keep server-side json validation', () => {
   const t = fsTools()
   assert.deepEqual(
     t.map((x) => x.name),
     ['read', 'glob', 'grep', 'edit', 'write'],
   )
-  assert.equal(t[3].eagerInput, true)
-  assert.equal(t[4].eagerInput, true)
+  // eager input streaming turns off the api's validation of tool json; big code bodies are where
+  // malformed json shows up (seen live: {"old_string">…), so edit/write don't use it
+  assert.equal(t[3].eagerInput, false)
+  assert.equal(t[4].eagerInput, false)
   for (const spec of t) {
     assert.equal(spec.input_schema.additionalProperties, false)
     assert.ok(spec.description.length > 80 && !/IMPORTANT|MUST/.test(spec.description))

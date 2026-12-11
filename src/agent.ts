@@ -407,6 +407,8 @@ export class Agent {
     stream.on('streamEvent', (ev) => {
       if (ev.type === 'content_block_start' && ev.content_block.type === 'tool_use') {
         toolBlocks.set(ev.index, { id: ev.content_block.id, name: ev.content_block.name, bytes: 0, lastEmit: 0 })
+        // without eager streaming the input arrives in one burst at the end; say what's being written now
+        this.#emit({ type: 'tool_input', agentId: this.id, id: ev.content_block.id, name: ev.content_block.name, bytes: 0 })
       } else if (ev.type === 'content_block_delta' && ev.delta.type === 'input_json_delta') {
         const b = toolBlocks.get(ev.index)
         if (b) {
@@ -487,9 +489,9 @@ export class Agent {
     // consecutive read-only calls run together; anything with effects runs alone, in order
     const groups: Prepared[][] = []
     for (const p of prepared) {
-      const isRead = !p.early && p.cls?.effect === 'read' && p.verdict === 'allow'
+      const parallel = (q: Prepared) => !q.early && q.cls?.effect === 'read' && !q.cls.exclusive && q.verdict === 'allow'
       const last = groups[groups.length - 1]
-      if (isRead && last && last.every((q) => !q.early && q.cls?.effect === 'read' && q.verdict === 'allow')) last.push(p)
+      if (parallel(p) && last && last.every(parallel)) last.push(p)
       else groups.push([p])
     }
 
@@ -568,10 +570,12 @@ export class Agent {
 
   async #prepare(block: ToolUseBlock): Promise<Prepared> {
     const spec = this.#tools.get(block.name)
-    const input = block.input
+    let input = block.input
     if (!spec) {
       return { block, input, early: { isError: true, content: `there is no tool named "${block.name}". available: ${[...this.#tools.keys()].join(', ')}` } }
     }
+    if (spec.aliases) block = { ...block, input: applyAliases(input, spec.aliases) }
+    input = block.input
     const problems = validate(spec.input_schema, input)
     if (problems.length) {
       return {
@@ -856,6 +860,22 @@ export function renderPlan(items: PlanItem[]): string {
   return items.map((i) => `${mark[i.status] ?? '[ ]'} ${i.content}`).join('\n')
 }
 
+/** rename habitual parameter names (top level, and inside an `edits` array) to ours */
+export function applyAliases(input: unknown, aliases: Record<string, string>): unknown {
+  const rename = (o: unknown): unknown => {
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return o
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(o as Record<string, unknown>)) {
+      const to = aliases[k]
+      if (to && !(to in (o as Record<string, unknown>))) out[to] = v
+      else out[k] = v
+    }
+    if (Array.isArray(out.edits)) out.edits = out.edits.map(rename)
+    return out
+  }
+  return rename(input)
+}
+
 function toResultBlock(id: string, r: ToolResult): BetaToolResultBlockParam {
   const block: BetaToolResultBlockParam = { type: 'tool_result', tool_use_id: id, content: r.content }
   if (r.isError) block.is_error = true
@@ -926,7 +946,11 @@ function describeError(err: unknown): string {
     const line = `api error ${err.status ?? ''}: ${body ?? err.message}`.trim()
     return err.status === 401 ? `${line}. ${AUTH_HINT}` : line
   }
-  return (err as Error)?.message ?? String(err)
+  const msg = (err as Error)?.message ?? String(err)
+  // the sdk's json parse failure for a tool input embeds the whole broken input; summarize it
+  const tool = /Unable to parse tool parameter JSON/i.test(msg)
+  if (tool) return "claude's tool call came back as malformed json (it happens with big code bodies); asking it again"
+  return msg
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {

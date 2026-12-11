@@ -70,6 +70,13 @@ const RULES: Record<string, Rule> = {
   defaults: R.defaults, crontab: R.crontab, sysctl: R.sysctl, hostname: R.hostname, mount: R.mount,
   kill: (c) => v('process', `${render(c)} signals other processes`), pkill: (c) => v('process', `${render(c)} kills matching processes`),
   killall: (c) => v('process', `${render(c)} kills matching processes`),
+  // tmux without its own socket drives the user's sessions; only looking is free. (the term tool
+  // runs a private tmux server, so the agent never needs this)
+  tmux: (c) => {
+    const sub = c.args.map((a) => a.text).find((t) => !t.startsWith('-') && !/^\d+$/.test(t)) ?? ''
+    if (/^(ls|list-sessions|list-windows|list-panes|has-session|has|capture-pane|capturep|display-message|display|show-options|show|list-keys|lsk|-V)$/.test(sub) || c.args.some((a) => a.text === '-V')) return v('read')
+    return v('process', `${render(c)} controls tmux sessions (yours included); the term tool has its own private one`)
+  },
   launchctl: R.bySub(['list', 'print', 'print-disabled', 'blame', 'version', 'help', 'getenv', 'managerpid', 'manageruid', 'managername'], 'process', (_c, s) => `launchctl ${s} changes background services`),
   systemctl: R.bySub(['status', 'list-units', 'list-unit-files', 'list-timers', 'list-sockets', 'list-dependencies', 'is-active', 'is-enabled', 'is-failed', 'show', 'cat', 'help'], 'process', (_c, s) => `systemctl ${s} changes system services`),
   service: (c) => (positionals(c.args)[1]?.text === 'status' ? v('read') : v('process', `${render(c)} changes system services`)),
@@ -140,8 +147,8 @@ const HEADS = new Set(['for', 'case', 'select', 'function', 'coproc'])
 const FORK_BOMB = /(\S+)\s*\(\)\s*\{[^}]*\1\s*\|\s*\1/
 const MAX_DEPTH = 6
 
-export function classifyCommand(command: string, opts: { root: string; cwd: string }): Classification {
-  const r = classifyString(command, { root: opts.root, cwd: opts.cwd, depth: 0, src: command })
+export function classifyCommand(command: string, opts: { root: string; cwd: string; scratch?: string }): Classification {
+  const r = classifyString(command, { root: opts.root, cwd: opts.cwd, depth: 0, src: command, scratch: opts.scratch })
   const paths = [...new Set(r.paths)]
   return { effect: r.effect, reason: r.reason ?? (r.effect === 'read' ? 'read-only command' : undefined), ...(paths.length ? { paths } : {}) }
 }
@@ -153,6 +160,7 @@ interface Base {
   src: string
   vars?: Map<string, string | null>
   downloaded?: Set<string>
+  scratch?: string
 }
 
 function classifyString(src: string, base: Base): V {
@@ -167,9 +175,10 @@ function classifyString(src: string, base: Base): V {
     depth: base.depth,
     venv: false,
     src: base.src,
+    scratch: base.scratch,
     vars,
     downloaded,
-    recurse: (inner) => classifyString(inner, { root: base.root, cwd: x.cwd, depth: base.depth + 1, src: base.src, vars, downloaded }),
+    recurse: (inner) => classifyString(inner, { root: base.root, cwd: x.cwd, depth: base.depth + 1, src: base.src, vars, downloaded, scratch: base.scratch }),
     dispatch: (words, cmd, prev) => dispatch(words, cmd, prev, x),
   }
   let out = v('read')

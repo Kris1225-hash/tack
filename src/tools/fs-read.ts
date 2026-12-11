@@ -48,6 +48,7 @@ const DIR_LEVEL2_CAP = 30
 export function readTool(opts: FsToolOptions): ToolSpec<ReadInput> {
   return {
     name: 'read',
+    aliases: { file_path: 'path' },
     description:
       'Read a file or directory. Text comes back with line numbers (cat -n style: number, tab, line); a file longer than 2000 lines or 60 KB stops with a footer giving the offset to continue from. ' +
       'A directory lists two levels of its contents. Images and PDFs are shown to you visually; Jupyter notebooks render as cells with their text outputs. Binary files are refused (inspect those with bash). ' +

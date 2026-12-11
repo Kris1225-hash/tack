@@ -346,8 +346,8 @@ export class TerminalManager {
     this.#terms.delete(id)
   }
 
-  /** poll until the screen stops changing for quietMs (or maxMs passes) */
-  async settle(id: string, quietMs: number, maxMs: number, signal?: AbortSignal): Promise<Screen> {
+  /** poll until the screen stops changing for quietMs (or maxMs passes: animated screens never settle) */
+  async settle(id: string, quietMs: number, maxMs: number, signal?: AbortSignal): Promise<Screen & { settled: boolean }> {
     const deadline = Date.now() + maxMs
     let last = await this.screen(id)
     let stableSince = Date.now()
@@ -358,10 +358,16 @@ export class TerminalManager {
         last = now
         stableSince = Date.now()
       } else if (Date.now() - stableSince >= quietMs || now.dead) {
-        return now
+        return { ...now, settled: true }
       }
     }
-    return last
+    return { ...last, settled: last.dead }
+  }
+
+  /** the screen with its escape codes made visible (␛[1;31m…), for checking colours */
+  async rawScreen(id: string): Promise<string> {
+    const raw = await this.#tmux(['capture-pane', '-p', '-e', '-t', id])
+    return tidy(raw.replace(/\x1b/g, '␛')).join('\n')
   }
 
   async shutdown(): Promise<void> {
@@ -408,16 +414,68 @@ interface TermInput {
   timeout?: number
   quiet_ms?: number
   scrollback?: number
+  repeat?: number
+  interval_ms?: number
+  frames?: number
+  ansi?: boolean
 }
 
 const err = (what: string, next: string): ToolResult => ({ isError: true, content: `Error: ${what}\nNext: ${next}` })
 
 export function termTool(tm: TerminalManager): ToolSpec<TermInput> {
   const need = (input: TermInput): Term | ToolResult => {
-    if (!input.id) return err(`${input.action} needs an id.`, `pass id (open terminals: ${tm.ids().join(', ') || 'none'}).`)
+    if (!input.id && tm.ids().length === 1) input.id = tm.ids()[0]
+    if (!input.id) return err(`${input.action} needs an id.`, tm.ids().length ? `pass id; open terminals: ${tm.ids().join(', ')}.` : 'start one with action "start" first.')
     const t = tm.get(input.id)
     return t ?? err(`no terminal "${input.id}".`, tm.ids().length ? `open terminals: ${tm.ids().join(', ')}.` : 'start one with action "start".')
   }
+
+  const classifyTerm = async (i: TermInput, ctx: ToolContext): Promise<Classification> => {
+      if (i.action === 'snapshot' || i.action === 'wait' || i.action === 'list') return { effect: 'read' }
+      if (i.action === 'kill') return { effect: 'local', reason: `stops terminal ${i.id}` }
+      if (i.action === 'start') {
+        const cwd = i.cwd ? resolvePath(ctx.root, i.cwd) : ctx.root
+        return tm.classifyStart(i.command ?? '', cwd).cls
+      }
+      // send
+      const t = tm.get(i.id ?? (tm.ids().length === 1 ? tm.ids()[0] : ''))
+      if (!t) return { effect: 'read' } // run() reports the bad id
+      const inherited: Classification = { effect: t.effect === 'read' ? 'local' : t.effect, reason: `keys to ${t.command}` }
+      // judge by what's in the foreground now, not by what was started: a tui can drop to a shell, a shell can start python
+      const fg = basename((await tm.foreground(t.id)).replace(/^-/, ''))
+      const shell = fg ? SHELLS.has(fg) : t.shell
+      // `node game.js` and a node repl both report "node". it's a repl only when the terminal was
+      // started as a bare interpreter, or a different program has since taken the foreground
+      // (a shell that started python). an app's keys are the app's, so they inherit its effect
+      const words = t.command.trim().split(/\s+/).filter((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w))
+      const started = basename(words[0] ?? '').toLowerCase()
+      const bare = words.slice(1).every((w) => w.startsWith('-') && w !== '-c' && w !== '-e' && w !== '-m') || words.includes('-i')
+      const same = (a: string, b: string) => a.toLowerCase().replace(/[\d.]+$/, '') === b.toLowerCase().replace(/[\d.]+$/, '')
+      const repl = fg ? REPL.test(fg) && (bare || !same(fg, started)) : false
+      if (!shell && !repl) return { ...inherited, exclusive: true }
+      const keys = (i.keys ?? []).map((k) => tmuxKey(k) ?? k)
+      // ctrl-x ctrl-e (or esc v in vi mode) hands the line to $EDITOR and runs it when the editor exits,
+      // with no enter for us to see; escape sequences can also recall history
+      if (shell && (keys.some((k) => k === 'C-x' || k === 'Escape' || /^M-/.test(k)) || /[\x18\x1b]/.test(i.text ?? ''))) {
+        return { effect: 'process', reason: `sends editing keys to the shell in terminal ${t.id} (ctrl-x / escape / alt), which can run the line without an enter` }
+      }
+      const { submitted } = replayLine({ line: t.line, unknown: t.lineUnknown }, i.text ?? '', keys)
+      if (!submitted.length) return { effect: 'read', reason: 'typing without running anything', exclusive: true }
+      if (shell && submitted.some((l) => l.unknown)) {
+        return { effect: 'process', reason: `runs a line in terminal ${t.id} that the shell recalled or completed (history, tab, cursor keys), so it can't be checked first` }
+      }
+      const line = submitted.map((l) => l.line).filter((l) => l.trim()).join('\n')
+      if (!line.trim()) return { effect: 'read' }
+      const shown = line.length > 80 ? line.slice(0, 77) + '…' : line
+      if (repl && !shell) {
+        const cls = classifyCode(line, { root: ctx.root, cwd: t.cwd })
+        const effect = cls.effect === 'local' && inherited.effect !== 'local' ? inherited.effect : cls.effect
+        return { ...cls, effect, reason: `runs in the ${fg} repl in terminal ${t.id}: ${shown}${cls.reason ? ` (${cls.reason})` : ''}` }
+      }
+      if (HISTORY.test(line)) return { effect: 'process', reason: `runs a command from shell history in terminal ${t.id} (${shown}), which can't be checked first` }
+      const cls = classifyCommand(line, { root: ctx.root, cwd: t.cwd, scratch: ctx.scratchDir })
+      return { ...cls, reason: `runs in terminal ${t.id}: ${shown}${cls.reason ? ` (${cls.reason})` : ''}` }
+    }
 
   return {
     name: 'term',
@@ -425,12 +483,12 @@ export function termTool(tm: TerminalManager): ToolSpec<TermInput> {
 
 actions:
 - start {command, cwd?, cols?, rows?}: launch and return the first screen.
-- send {id, text?, keys?}: type text literally, then press keys in order (names: enter, esc, tab, shift-tab, backspace, delete, up, down, left, right, home, end, pageup, pagedown, space, f1-f12, ctrl-c, ctrl-d, alt-x, …). Returns the screen once it settles.
-- snapshot {id, scrollback?}: the current screen; scrollback adds that many lines of history above it.
+- send {id, text?, keys?, repeat?, interval_ms?}: type text literally, then press keys in order (names: enter, esc, tab, shift-tab, backspace, delete, up, down, left, right, home, end, pageup, pagedown, space, f1-f12, ctrl-c, ctrl-d, alt-x, …). repeat does it n times, interval_ms apart (e.g. mash space 40 times, 30ms apart). Returns the screen once it settles, or after ~1.5s if it keeps changing (animations).
+- snapshot {id, scrollback?, frames?, interval_ms?, ansi?}: the current screen. frames samples it n times, interval_ms apart, to watch something move: the first frame in full, then only the rows that changed. ansi shows the raw colour codes. scrollback adds history above the screen.
 - wait {id, pattern?, timeout?, quiet_ms?}: block until a regex appears on screen, the screen is quiet for quiet_ms, or the program exits (timeout in seconds, default 30). Use this instead of repeated snapshots.
 - kill {id}, list.
 
-Screens come back as numbered rows; highlighted text (reverse video, background colour) is wrapped in ⟦ ⟧, since selection often lives only in colour. Programs keep running between calls, and the final screen and exit status stay readable after they exit. The user can attach to watch or type, so the screen can change between your calls. What you type into an interactive shell and run with enter is checked like a bash command; prefer bash for plain commands and job for servers and logs.`,
+Screens come back as numbered rows; highlighted text (reverse video, background colour) is wrapped in ⟦ ⟧, since selection often lives only in colour. id can be left out when only one terminal is open. Programs keep running between calls, and the final screen and exit status stay readable after they exit. Use this rather than running tmux yourself from bash: it never touches the user's own tmux sessions. The user can attach to watch or type, so the screen can change between your calls. What you type into an interactive shell and run with enter is checked like a bash command; prefer bash for plain commands and job for servers and logs.`,
     input_schema: {
       type: 'object',
       properties: {
@@ -446,6 +504,10 @@ Screens come back as numbered rows; highlighted text (reverse video, background 
         timeout: { type: 'number', minimum: 0.1, maximum: 600, description: 'wait: seconds (default 30)' },
         quiet_ms: { type: 'integer', minimum: 50, maximum: 60000, description: 'wait/send: how long the screen must stay unchanged to count as settled' },
         scrollback: { type: 'integer', minimum: 1, maximum: 5000 },
+        repeat: { type: 'integer', minimum: 1, maximum: 500, description: 'send: do it this many times' },
+        interval_ms: { type: 'integer', minimum: 0, maximum: 5000, description: 'send: pause between repeats (default 50). snapshot: gap between frames (default 200)' },
+        frames: { type: 'integer', minimum: 1, maximum: 30, description: 'snapshot: sample the screen this many times' },
+        ansi: { type: 'boolean', description: 'snapshot: show raw colour/style escape codes (as ␛[…m)' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -455,52 +517,19 @@ Screens come back as numbered rows; highlighted text (reverse video, background 
       if (i.action === 'start') return `term start ${i.command ?? ''}`
       if (i.action === 'send') {
         const parts = [i.text ? JSON.stringify(i.text.length > 40 ? i.text.slice(0, 37) + '…' : i.text) : '', ...(i.keys ?? [])].filter(Boolean)
-        return `term ${i.id} ← ${parts.join(' ')}`
+        return `term ${i.id ?? ''} ← ${parts.join(' ')}${(i.repeat ?? 1) > 1 ? ` ×${i.repeat}` : ''}`.replace('term  ←', 'term ←')
       }
-      if (i.action === 'wait') return `term ${i.id} wait${i.pattern ? ` /${i.pattern}/` : ''}`
+      if (i.action === 'wait') return `term ${i.id ?? ''} wait${i.pattern ? ` /${i.pattern}/` : ''}`
+      if (i.action === 'snapshot' && (i.frames ?? 1) > 1) return `term ${i.id ?? ''} snapshot ×${i.frames}`
       return `term ${i.action}${i.id ? ` ${i.id}` : ''}`
     },
 
     async classify(i, ctx): Promise<Classification> {
-      if (i.action === 'snapshot' || i.action === 'wait' || i.action === 'list') return { effect: 'read' }
-      if (i.action === 'kill') return { effect: 'local', reason: `stops terminal ${i.id}` }
-      if (i.action === 'start') {
-        const cwd = i.cwd ? resolvePath(ctx.root, i.cwd) : ctx.root
-        return tm.classifyStart(i.command ?? '', cwd).cls
-      }
-      // send
-      const t = i.id ? tm.get(i.id) : undefined
-      if (!t) return { effect: 'read' } // run() reports the bad id
-      const inherited: Classification = { effect: t.effect === 'read' ? 'local' : t.effect, reason: `keys to ${t.command}` }
-      // judge by what's in the foreground now, not by what was started: a tui can drop to a shell, a shell can start python
-      const fg = basename((await tm.foreground(t.id)).replace(/^-/, ''))
-      const shell = fg ? SHELLS.has(fg) : t.shell
-      const repl = fg ? REPL.test(fg) : false
-      if (!shell && !repl) return inherited
-      const keys = (i.keys ?? []).map((k) => tmuxKey(k) ?? k)
-      // ctrl-x ctrl-e (or esc v in vi mode) hands the line to $EDITOR and runs it when the editor exits,
-      // with no enter for us to see; escape sequences can also recall history
-      if (shell && (keys.some((k) => k === 'C-x' || k === 'Escape' || /^M-/.test(k)) || /[\x18\x1b]/.test(i.text ?? ''))) {
-        return { effect: 'process', reason: `sends editing keys to the shell in terminal ${t.id} (ctrl-x / escape / alt), which can run the line without an enter` }
-      }
-      const { submitted } = replayLine({ line: t.line, unknown: t.lineUnknown }, i.text ?? '', keys)
-      if (!submitted.length) return { effect: 'read', reason: 'typing without running anything' }
-      if (shell && submitted.some((l) => l.unknown)) {
-        return { effect: 'process', reason: `runs a line in terminal ${t.id} that the shell recalled or completed (history, tab, cursor keys), so it can't be checked first` }
-      }
-      const line = submitted.map((l) => l.line).filter((l) => l.trim()).join('\n')
-      if (!line.trim()) return { effect: 'read' }
-      const shown = line.length > 80 ? line.slice(0, 77) + '…' : line
-      if (repl && !shell) {
-        const cls = classifyCode(line, { root: ctx.root, cwd: t.cwd })
-        const effect = cls.effect === 'local' && inherited.effect !== 'local' ? inherited.effect : cls.effect
-        return { ...cls, effect, reason: `runs in the ${fg} repl in terminal ${t.id}: ${shown}${cls.reason ? ` (${cls.reason})` : ''}` }
-      }
-      if (HISTORY.test(line)) return { effect: 'process', reason: `runs a command from shell history in terminal ${t.id} (${shown}), which can't be checked first` }
-      const cls = classifyCommand(line, { root: ctx.root, cwd: t.cwd })
-      return { ...cls, reason: `runs in terminal ${t.id}: ${shown}${cls.reason ? ` (${cls.reason})` : ''}` }
+      const c = await classifyTerm(i, ctx)
+      // keystrokes change what any other call would see (a snapshot of the same screen), so a
+      // send never runs alongside anything, whatever its permission class
+      return i.action === 'send' ? { ...c, exclusive: true } : c
     },
-
     async run(i, ctx: ToolContext): Promise<ToolResult> {
       try {
         switch (i.action) {
@@ -521,7 +550,7 @@ Screens come back as numbered rows; highlighted text (reverse video, background 
             if (!i.command?.trim()) return err('start needs a command.', 'pass command, e.g. "npm run dev" or "bash".')
             const cwd = i.cwd ? resolvePath(ctx.root, i.cwd) : ctx.root
             const t = await tm.start(i.command, cwd, i.cols ?? 120, i.rows ?? 40)
-            const s = await tm.settle(t.id, 400, 4000, ctx.signal)
+            const s = await tm.settle(t.id, 400, 2500, ctx.signal)
             t.lastScreen = s.text
             ctx.emit({ type: 'notice', agentId: ctx.agentId, level: 'info', text: `terminal ${t.id} started (${i.command}). watch or take over: ${tm.attachCommand(t.id)}  (detach: ctrl-b d)` })
             const where = isInside(ctx.root, cwd) ? displayPath(ctx.root, cwd) : cwd
@@ -539,24 +568,62 @@ Screens come back as numbered rows; highlighted text (reverse video, background 
             if (!i.text && !keys.length) return err('send needs text or keys.', 'pass text to type and/or keys to press.')
             const before = await tm.screen(t.id).catch(() => null)
             if (before?.dead) return err(`terminal ${t.id} has exited (status ${before.exitStatus}).`, `read its last screen with snapshot, or start a new one.`)
-            await tm.sendText(t.id, i.text ?? '')
-            await tm.sendKeys(t.id, keys)
-            // track the pending line so the next enter is classified with all of it
-            const { after } = replayLine({ line: t.line, unknown: t.lineUnknown }, i.text ?? '', keys)
-            t.line = after.line
-            t.lineUnknown = after.unknown
-            const s = await tm.settle(t.id, i.quiet_ms ?? 300, 5000, ctx.signal)
+            const repeat = Math.max(1, Math.min(500, i.repeat ?? 1))
+            const gap = Math.max(0, Math.min(5000, i.interval_ms ?? 50))
+            if (repeat * gap > 60_000) return err(`repeat × interval_ms is ${((repeat * gap) / 1000).toFixed(0)}s; the cap is 60s.`, 'use fewer repeats or a shorter interval, or split it across calls.')
+            for (let n = 0; n < repeat; n++) {
+              if (ctx.signal.aborted) break
+              if (n > 0 && gap) await sleep(gap)
+              await tm.sendText(t.id, i.text ?? '')
+              await tm.sendKeys(t.id, keys)
+              // track the pending line so the next enter is classified with all of it
+              const { after } = replayLine({ line: t.line, unknown: t.lineUnknown }, i.text ?? '', keys)
+              t.line = after.line
+              t.lineUnknown = after.unknown
+            }
+            const s = await tm.settle(t.id, i.quiet_ms ?? 300, 1500, ctx.signal)
             const changed = s.text !== (before?.text ?? '')
             t.lastScreen = s.text
-            return { content: renderScreen(t, s, changed ? undefined : 'screen unchanged') }
+            const note = !changed ? 'screen unchanged' : !s.settled ? 'still changing after 1.5s (animated?); this is the latest frame, use snapshot with frames to watch it' : undefined
+            return { content: renderScreen(t, s, [repeat > 1 ? `sent ×${repeat}` : '', note ?? ''].filter(Boolean).join(' · ') || undefined) }
           }
           case 'snapshot': {
             const t = need(i)
             if ('content' in t) return t
+            if (i.ansi) {
+              const raw = await tm.rawScreen(t.id)
+              return { content: `[term ${t.id} · raw escape codes shown as ␛ · ${t.cols}x${t.rows}]\n${raw}` }
+            }
+            const frames = Math.max(1, Math.min(30, i.frames ?? 1))
             const s = await tm.screen(t.id, { scrollback: i.scrollback })
             const note = s.text === t.lastScreen ? 'unchanged since your last look' : undefined
-            t.lastScreen = s.text
-            return { content: renderScreen(t, s, note) }
+            if (frames === 1) {
+              t.lastScreen = s.text
+              return { content: renderScreen(t, s, note) }
+            }
+            // a filmstrip: the first frame in full, then only what changed, so motion is cheap to see
+            const gap = Math.max(20, Math.min(5000, i.interval_ms ?? 200))
+            const parts = [renderScreen(t, s, `frame 1 of ${frames}`)]
+            let prev = s.text.split('\n')
+            const t0 = Date.now()
+            for (let f = 2; f <= frames && !ctx.signal.aborted; f++) {
+              await sleep(gap)
+              const cur = await tm.screen(t.id)
+              const rows = cur.text.split('\n')
+              const changed: number[] = []
+              for (let r = 0; r < Math.max(rows.length, prev.length); r++) if ((rows[r] ?? '') !== (prev[r] ?? '')) changed.push(r)
+              const at = `+${Date.now() - t0}ms`
+              if (!changed.length) parts.push(`[frame ${f} · ${at} · no change]`)
+              else {
+                const w = String(Math.max(rows.length, 1)).length
+                const span = changed.length > 1 ? `rows ${changed[0] + 1}-${changed[changed.length - 1] + 1}` : `row ${changed[0] + 1}`
+                parts.push(`[frame ${f} · ${at} · ${changed.length} changed (${span})${cur.dead ? ` · exited ${cur.exitStatus}` : ''}]\n${changed.map((r) => `${String(r + 1).padStart(w)}│${rows[r] ?? ''}`).join('\n')}`)
+              }
+              prev = rows
+              if (cur.dead) break
+              t.lastScreen = cur.text
+            }
+            return { content: parts.join('\n') }
           }
           case 'wait': {
             const t = need(i)
