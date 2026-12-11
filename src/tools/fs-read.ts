@@ -265,6 +265,10 @@ function binaryError(shown: string, buf: Buffer, size: number): ToolResult {
 
 function missingOrUnreadable(err: NodeJS.ErrnoException, abs: string, shown: string, root: string): ToolResult {
   if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
+    // /memories/... is the memory tool's virtual store, not a real directory
+    if (abs === '/memories' || abs.startsWith('/memories/')) {
+      return fail(`${shown} is a memory path; it only exists inside the memory tool.`, null, `use memory with command "view" and path "${abs}" (or "create" to start the file).`)
+    }
     const near = suggestSimilar(abs).map((p) => displayPath(root, p))
     return fail(`${shown} does not exist.`, near.length ? `Did you mean: ${near.join(', ')}` : null, near.length ? 'read that path, or glob for the file.' : 'check the path, or find the file with glob (e.g. pattern: "**/name*").')
   }

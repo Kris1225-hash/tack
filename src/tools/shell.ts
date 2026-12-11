@@ -635,7 +635,7 @@ export function shellTools(pm: ProcessManager): ToolSpec[] {
     description: [
       'Run a bash command and get its combined stdout/stderr and exit code.',
       'Each call is a fresh `/bin/bash -c` process. A `cd` carries over to your later calls only if the command exits 0 and ends inside the workspace; environment variables and shell functions never carry over, so set them in the same command. A relative `cwd` resolves against the workspace root.',
-      'stdin is closed, so anything that prompts fails fast: pass --yes / non-interactive flags.',
+      'stdin is closed and there is no tty (TERM=dumb, NO_COLOR=1, PAGER=cat), so anything that prompts fails fast: pass --yes / non-interactive flags. This says nothing about the user\'s real terminal. Never run curses/TUI programs, editors or REPLs here; use the `term` tool, which is a real terminal (tmux-256color, full color) you can see and type into.',
       'Output comes back cleaned (no colors, progress redraws collapsed, repeated lines folded) and capped at the first and last 16 KB; when the middle is cut, the marker names a file with the full output that you can read or grep instead of re-running. A trailer like `[exit 1 · 2.3s]` ends every result; a non-zero exit is reported there, not as a tool error.',
       'A command still running at `timeout` (default 120s, max 600) is not killed: it becomes a background job and you are told when it exits. Use `background: true` up front for servers, watchers and long builds; `ready_pattern` tells you when a matching line appears, `notify_pattern` forwards matching lines (rate-limited). Check on or stop jobs with the `job` tool.',
       'For looking at files prefer the dedicated read/search tools; they are faster and run in parallel.',

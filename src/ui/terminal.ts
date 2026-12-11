@@ -370,6 +370,7 @@ class Repl implements QuestionHost {
   #rlClosed = false
   #done: () => void = () => {}
   #unsub: () => void = () => {}
+  #pulse: ReturnType<typeof setInterval> | null = null
   readonly #onSigint = () => this.#sigint()
 
   constructor(rt: RuntimeHandle, ui: TerminalUI, opts: ReplOptions) {
@@ -391,6 +392,11 @@ class Repl implements QuestionHost {
     return new Promise<void>((resolve) => {
       this.#done = resolve
       this.#unsub = this.#rt.on((ev) => this.#r.handle(ev))
+      // the pulse: a live "thinking · 12s" / "running bash · 40s" line whenever things go quiet
+      if (this.#tty) {
+        this.#pulse = setInterval(() => this.#r.tick(Date.now(), this.#active !== null), 250)
+        this.#pulse.unref?.()
+      }
       this.#banner()
       this.#setupInput()
       this.#ui.attach(this)
@@ -678,6 +684,7 @@ class Repl implements QuestionHost {
     this.#finished = true
     this.#ui.detach()
     this.#unsub()
+    if (this.#pulse) clearInterval(this.#pulse)
     this.#r.finish()
     this.#screen.footer(false)
     this.#screen.flush()

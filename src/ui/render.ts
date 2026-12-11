@@ -71,8 +71,59 @@ export class Renderer {
     return this.#ctx
   }
 
+  // ---------------------------------------------------------------- the pulse
+  // opus thinks silently (display "updates" hides reasoning), and some tools run for minutes.
+  // without a sign of life the screen looks dead, so tick() fills silences with a live status
+
+  #busySince: number | null = null
+  #lastEvent = 0
+  /** a status line this renderer set for a reason (tool input streaming), which the pulse leaves alone */
+  #ownStatus = false
+  #pulseShown = false
+  #running = new Map<string, { name: string; summary: string; since: number }>()
+
+  /** call every ~250ms. paused: an approval or question owns the prompt */
+  tick(now = Date.now(), paused = false): void {
+    if (this.#busySince === null || paused || this.#ownStatus) {
+      if (this.#pulseShown && (paused || this.#busySince === null)) {
+        this.#pulseShown = false
+        this.#status(null)
+      }
+      return
+    }
+    if (now - this.#lastEvent < 900 && !this.#pulseShown) return
+    const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+    const frame = frames[Math.floor(now / 100) % frames.length]
+    const t = this.#t
+    let line: string
+    const tools = [...this.#running.values()]
+    if (tools.length) {
+      const oldest = tools.reduce((a, b) => (a.since < b.since ? a : b))
+      const what = tools.length === 1 ? truncate(oldest.summary, Math.max(20, this.width - 40)) : `${tools.length} tools (${[...new Set(tools.map((x) => x.name))].join(', ')})`
+      line = `${t.accent(frame)} ${t.dim(`running ${what} · ${fmtSecs(now - oldest.since)}`)}`
+    } else {
+      line = `${t.accent(frame)} ${t.dim(`thinking · ${fmtSecs(now - this.#lastEvent)}`)}${t.dim(` · turn ${fmtSecs(now - this.#busySince)} · ctrl-c interrupts`)}`
+    }
+    this.#pulseShown = true
+    this.#status(line)
+  }
+
   handle(ev: AgentEvent): void {
     const main = ev.agentId === 'main'
+    if (ev.type !== 'usage') this.#lastEvent = Date.now()
+    if (main && ev.type === 'turn_start') this.#busySince = Date.now()
+    if (main && ev.type === 'turn_end') {
+      this.#busySince = null
+      this.#running.clear()
+    }
+    if (ev.type === 'tool_start') this.#running.set(ev.id, { name: ev.name, summary: ev.summary || ev.name, since: Date.now() })
+    if (ev.type === 'tool_end') this.#running.delete(ev.id)
+    // anything that prints replaces the pulse; tool_input sets its own status below
+    if (this.#pulseShown && ev.type !== 'usage') {
+      this.#pulseShown = false
+      this.#status(null)
+    }
+    this.#ownStatus = ev.type === 'tool_input'
     switch (ev.type) {
       case 'turn_start':
         if (main) {
@@ -354,6 +405,11 @@ export class Renderer {
     this.#fallbackStatus = false
     this.#sink.write('\r\x1b[2K')
   }
+}
+
+function fmtSecs(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
 }
 
 function verb(tool: string): string {

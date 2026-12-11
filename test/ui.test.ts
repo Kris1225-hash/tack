@@ -865,3 +865,27 @@ describe('repl', () => {
     assert.match(r.out(), /› fix the build\n\nok: fix the build/)
   })
 })
+
+describe('the pulse (sign of life while the model thinks or a tool runs)', () => {
+  test('silence after a turn starts shows "thinking"; a running tool shows its name; output clears it', () => {
+    const s = sink({ tty: true, status: true })
+    const r = new Renderer(s, color)
+    const t0 = Date.now()
+    r.handle({ type: 'turn_start', agentId: 'main' })
+    r.tick(t0 + 300)
+    assert.equal(s.statuses.length, 0, 'not before ~1s of quiet')
+    r.tick(t0 + 5_000)
+    assert.match(s.statuses.at(-1) ?? '', /thinking · \d+s · turn \d+s · ctrl-c interrupts/)
+    r.handle({ type: 'tool_start', agentId: 'main', id: 'b1', name: 'bash', summary: '$ npm test', input: {} })
+    assert.equal(s.statuses.at(-1), null, 'printing replaces the pulse')
+    r.tick(Date.now() + 3_000)
+    assert.match(s.statuses.at(-1) ?? '', /running \$ npm test · [23]s/)
+    r.tick(Date.now() + 3_000, true)
+    assert.equal(s.statuses.at(-1), null, 'an approval prompt pauses it')
+    r.handle({ type: 'tool_end', agentId: 'main', id: 'b1', name: 'bash', result: { content: 'ok' }, ms: 3000 })
+    r.handle({ type: 'turn_end', agentId: 'main', stopReason: 'end_turn', receipt: receipt() })
+    const before = s.statuses.length
+    r.tick(Date.now() + 10_000)
+    assert.equal(s.statuses.length, before, 'nothing once the turn is over')
+  })
+})
