@@ -1,9 +1,10 @@
 // bash + job (research/03 §5.7, §5.8): one-shot `/bin/bash -c` processes with a tracked
 // cwd per agent, bounded output, and background jobs instead of killed long commands.
 // job events (ready / notify / exit) reach the model through ProcessManager.remind.
-import { closeSync, createReadStream, mkdirSync, openSync, readdirSync, statSync, writeSync } from 'node:fs'
-import { join } from 'node:path'
+import { closeSync, createReadStream, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { classifyCommand } from '../shellclass.ts'
+import { parseShell } from './shell-parse.ts'
 import type { ToolContext, ToolResult, ToolSpec } from '../types.ts'
 import { displayPath, isInside, resolvePath } from './paths.ts'
 import { Capture, fmtAgo, fmtDuration, LineSplitter, SPILL_CAP_BYTES } from './shell-output.ts'
@@ -178,7 +179,9 @@ export class ProcessManager {
     const env = await this.env()
     if (ctx.signal.aborted) return { content: '[interrupted by the user before it started]', meta }
     if (input.background) return this.#startBackground(input, ctx, startDir, env, ready, notify)
-    return this.#runForeground(input, ctx, startDir, env, ready, notify)
+    const result = await this.#runForeground(input, ctx, startDir, env, ready, notify)
+    if (result.meta?.exitCode === 0) noteShellReads(input.command, startDir, ctx)
+    return result
   }
 
   async #runForeground(input: BashInput, ctx: ToolContext, startDir: string, env: Record<string, string>, ready?: RegExp, notify?: RegExp): Promise<ToolResult> {
@@ -632,24 +635,22 @@ export class ProcessManager {
 export function shellTools(pm: ProcessManager): ToolSpec[] {
   const bash: ToolSpec<BashInput> = {
     name: 'bash',
-    description: [
-      'Run a bash command and get its combined stdout/stderr and exit code.',
-      'Each call is a fresh `/bin/bash -c` process. A `cd` carries over to your later calls only if the command exits 0 and ends inside the workspace; environment variables and shell functions never carry over, so set them in the same command. A relative `cwd` resolves against the workspace root.',
-      'stdin is closed and there is no tty (TERM=dumb, NO_COLOR=1, PAGER=cat), so anything that prompts fails fast: pass --yes / non-interactive flags. This says nothing about the user\'s real terminal. Never run curses/TUI programs, editors or REPLs here; use the `term` tool, which is a real terminal (tmux-256color, full color) you can see and type into.',
-      'Output comes back cleaned (no colors, progress redraws collapsed, repeated lines folded) and capped at the first and last 16 KB; when the middle is cut, the marker names a file with the full output that you can read or grep instead of re-running. A trailer like `[exit 1 · 2.3s]` ends every result; a non-zero exit is reported there, not as a tool error.',
-      'A command still running at `timeout` (default 120s, max 600) is not killed: it becomes a background job and you are told when it exits. Use `background: true` up front for servers, watchers and long builds; `ready_pattern` tells you when a matching line appears, `notify_pattern` forwards matching lines (rate-limited). Check on or stop jobs with the `job` tool.',
-      'For looking at files prefer the dedicated read/search tools; they are faster and run in parallel.',
-    ].join('\n'),
+    description:
+      'Run a command with /bin/bash -c in a fresh process. Returns stdout+stderr with a trailer like `[exit 1 · 2.3s]` (a non-zero exit is data, not a tool error). ' +
+      'A `cd` carries over to later calls only if the command exits 0 inside the workspace; variables never do. ' +
+      'No tty and stdin is closed (TERM=dumb), so pass non-interactive flags; use term for TUIs, editors and REPLs. ' +
+      'Output is cleaned and capped, keeping head and tail; when cut, the marker names a file with all of it. ' +
+      'A command still running at `timeout` is moved to the background, not killed, and you are told when it exits. Start servers and watchers with `background: true`; manage jobs with `job`.',
     input_schema: {
       type: 'object',
       properties: {
-        command: { type: 'string', minLength: 1, description: 'The command to run in bash.' },
-        description: { type: 'string', description: '5-10 words saying what this does, shown to the user.' },
-        cwd: { type: 'string', description: "Directory to run in (workspace-relative or absolute). Default: your current directory (the workspace root unless an earlier cd moved it). Doesn't change the current directory by itself." },
-        timeout: { type: 'integer', minimum: 1, maximum: 600, description: 'Seconds before the command is moved to the background (not killed). Default 120.' },
-        background: { type: 'boolean', description: 'Start as a background job and return at once (servers, watchers, long builds). Its stdin stays open for `job send`.' },
-        ready_pattern: { type: 'string', description: 'Regex; you are told once when a line of output matches (e.g. "listening on|ready in"). For background jobs, or commands that time out into one.' },
-        notify_pattern: { type: 'string', description: 'Regex; matching output lines are forwarded to you as they appear, batched at most every 15s. Include failure signatures, not just success.' },
+        command: { type: 'string', minLength: 1 },
+        description: { type: 'string', description: '5-10 words for the user' },
+        cwd: { type: 'string', description: 'default: your current directory (the root unless a cd moved it)' },
+        timeout: { type: 'integer', minimum: 1, maximum: 600, description: 'seconds before it moves to the background (default 120)' },
+        background: { type: 'boolean', description: 'start as a job and return at once; stdin stays open for job send' },
+        ready_pattern: { type: 'string', description: 'regex; you are told once when output matches' },
+        notify_pattern: { type: 'string', description: 'regex; matching lines are forwarded as they appear (batched, at most every 15s)' },
       },
       required: ['command'],
       additionalProperties: false,
@@ -681,23 +682,18 @@ export function shellTools(pm: ProcessManager): ToolSpec[] {
 
   const job: ToolSpec<JobInput> = {
     name: 'job',
-    description: [
-      'Inspect or control background jobs (commands started with bash `background: true`, or that ran past their timeout). You are told automatically when a job exits, so there is no need to poll.',
-      '- list: every job with its state, runtime and last output line.',
-      '- output: what the job printed since you last looked, capped like bash (`since_start: true` for everything).',
-      '- wait: block until the job exits, `pattern` (regex) appears in new output, or `timeout` seconds pass (default 60, max 600); returns the status and new output.',
-      '- send: write `input` to the job\'s stdin (jobs started with background: true only; no newline is added for you).',
-      '- kill: stop the job and every process it started (SIGTERM, then SIGKILL after 5s).',
-    ].join('\n'),
+    description:
+      "Control background jobs. You're told when one exits, so there's no need to poll. " +
+      'list · output (new since your last look; since_start for all) · wait (until exit, `pattern` in new output, or `timeout` seconds, default 60) · send (`input` to stdin; background jobs only; no newline added) · kill (the job and its children).',
     input_schema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'output', 'send', 'kill', 'wait'], description: 'What to do.' },
-        id: { type: 'integer', minimum: 1, description: 'Job number (all actions except list).' },
-        input: { type: 'string', description: 'send only: text to write to stdin, e.g. "y\\n".' },
-        since_start: { type: 'boolean', description: 'output only: return everything from the start instead of only what is new.' },
-        timeout: { type: 'integer', minimum: 1, maximum: 600, description: 'wait only: seconds to wait at most. Default 60.' },
-        pattern: { type: 'string', description: 'wait only: regex; stop waiting as soon as a new output line matches.' },
+        action: { type: 'string', enum: ['list', 'output', 'send', 'kill', 'wait'] },
+        id: { type: 'integer', minimum: 1 },
+        input: { type: 'string' },
+        since_start: { type: 'boolean' },
+        timeout: { type: 'integer', minimum: 1, maximum: 600 },
+        pattern: { type: 'string' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -770,4 +766,38 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
     }
     signal.addEventListener('abort', done, { once: true })
   })
+}
+
+/** printing a file shows it to the model as surely as `read` does; tell the ledger, so a later
+ * write of that file isn't refused as "never seen" (bash is the main way to look at files) */
+const FULL_VIEW = new Set(['cat', 'bat'])
+const PART_VIEW = new Set(['head', 'tail', 'nl', 'sed'])
+function noteShellReads(command: string, cwd: string, ctx: ToolContext): void {
+  let parsed
+  try {
+    parsed = parseShell(command)
+  } catch {
+    return
+  }
+  if (parsed.error) return
+  for (const c of parsed.commands) {
+    const words = c.words.map((w) => w)
+    const prog = words[0] ? basename(words[0].text) : ''
+    const full = FULL_VIEW.has(prog)
+    if (!full && !PART_VIEW.has(prog)) continue
+    if (prog === 'sed' && !words.some((w) => w.text === '-n')) continue
+    // `cat a > b` copies rather than shows; `cat a 2>&1` still shows
+    if (c.redirects.some((r) => r.target !== undefined && /^(>|&>)/.test(r.op))) continue
+    for (const w of words.slice(1)) {
+      if (w.dynamic || w.text.startsWith('-') || (prog === 'sed' && /^\d|^\/|p$/.test(w.text) && !/[./]/.test(w.text.slice(0, 1)))) continue
+      const abs = resolvePath(cwd, w.text)
+      try {
+        const st = statSync(abs)
+        if (!st.isFile() || st.size > 4 * 1024 * 1024) continue
+        ctx.files.noteRead(abs, readFileSync(abs), { partial: !full })
+      } catch {
+        /* not a file we can see; nothing to note */
+      }
+    }
+  }
 }

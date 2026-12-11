@@ -115,8 +115,6 @@ export class Agent {
   #effort: Effort
   #previousMessageId: string | undefined
   #commands: TurnReceipt['commands'] = []
-  #roundsSincePlan = 0
-  #silentRounds = 0
   #rounds = 0
   #toolCalls = 0
   /** staged messages: sent with the next request, committed only with the reply to them */
@@ -264,11 +262,17 @@ export class Agent {
 
         // the reply answers what's pending, so they enter history together
         const content = echoable(msg.content)
+        const visible = content.some((b) => (b.type === 'text' && (b as { text: string }).text.trim()) || b.type === 'tool_use' || b.type === 'server_tool_use')
+        if (!visible && msg.stop_reason === 'end_turn') {
+          // an empty reply ("done" with nothing said): don't commit it; keep the user's words
+          this.#notice('warn', 'claude ended the turn without saying anything. send a message to continue.')
+          stopReason = 'empty'
+          break
+        }
         this.#commitPending()
         this.transcript.append({ role: 'assistant', content })
         const said = textOf(content)
         if (said.trim()) finalText = said
-        this.#silentRounds = said.trim() ? 0 : this.#silentRounds + 1
 
         if (msg.stop_reason === 'pause_turn') continue // a server tool loop paused; resend to resume it
 
@@ -747,7 +751,6 @@ export class Agent {
         get: () => this.#plan,
         set: (items) => {
           this.#plan = items
-          this.#roundsSincePlan = 0
           this.#emit({ type: 'plan', agentId: this.id, items })
         },
       },
@@ -794,17 +797,9 @@ export class Agent {
     } catch {
       /* the ledger is best-effort here */
     }
-    if (round !== null && this.#plan.some((i) => i.status !== 'completed')) {
-      if (++this.#roundsSincePlan >= 15) {
-        this.#roundsSincePlan = 0
-        notes.push(`plan check-in. your todos as last saved:\n${renderPlan(this.#plan)}\nif they've drifted from what you're actually doing, update them.`)
-      }
-    }
-    // with display "updates" the user already sees between-tool progress notes
-    if (round !== null && !this.#d.isSubagent && this.#d.config.thinkingDisplay !== 'updates' && this.#silentRounds >= 8) {
-      this.#silentRounds = 0
-      notes.push("the user hasn't heard from you in a while. a one-line note on where things stand helps them follow along.")
-    }
+    // no plan check-ins or "say something" nudges: current models keep their own plan and
+    // narrate unprompted; harness reminders here only carry facts the model can't see
+    void round
     if (!notes.length) return
     const text = notes.join('\n\n')
     if (caps(this.model).systemMessages) {

@@ -393,3 +393,27 @@ describe('bash + checkpoint coverage', () => {
     await pm.shutdown()
   })
 })
+
+describe('files seen through bash count as seen', () => {
+  test('cat via bash lets a later write go through; head is a partial view; cat > copy is not a view', async () => {
+    const { FileLedgerImpl } = await import('../src/tools/fs.ts')
+    const { writeFileSync } = await import('node:fs')
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'tack-seen-')))
+    writeFileSync(join(root, 'stats.py'), 'def mean(xs):\n    return sum(xs) / len(xs)\n')
+    writeFileSync(join(root, 'notes.md'), 'a\nb\nc\n')
+    writeFileSync(join(root, 'other.txt'), 'x\n')
+    const files = new FileLedgerImpl(root)
+    const pm = new ProcessManager({ root, scratchDir: join(root, '.s'), remind: () => {}, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: root } })
+    const [bash] = shellTools(pm)
+    const ctx = { root, cwd: root, agentId: 'main', files, signal: new AbortController().signal, scratchDir: join(root, '.s'), emit: () => {} } as never
+    assert.equal((await files.check(join(root, 'stats.py')))?.kind, 'never_read')
+    await bash.run({ command: 'ls -la; cat stats.py 2>&1' }, ctx)
+    assert.equal(await files.check(join(root, 'stats.py')), null, 'cat counts as seen')
+    await bash.run({ command: 'head -2 notes.md' }, ctx)
+    assert.equal(await files.check(join(root, 'notes.md')), null)
+    assert.equal(files.wasPartial(join(root, 'notes.md')), true)
+    await bash.run({ command: 'cat other.txt > copy.txt' }, ctx)
+    assert.equal((await files.check(join(root, 'other.txt')))?.kind, 'never_read', 'a copy is not a view')
+    await pm.shutdown()
+  })
+})

@@ -69,11 +69,11 @@ configure with `reviewerModel` / `reviewerEffort`.
 - **`bash`**: a fresh process per call. `cd` carries over only when the command succeeds inside the workspace, stdin is closed, and ANSI codes and progress bars are stripped. long output keeps both head and tail, with the full log saved to a file. **commands that outlive their timeout move to the background instead of being killed**
 - **`job`**: background jobs with `ready_pattern` / `notify_pattern`. exits and matches reach the model as system messages, so it never has to poll
 - **`term`**: real terminals the agent can see and type into: tuis, repls, debuggers, installers that prompt. they run on a private tmux server, and snapshots are a numbered text grid with highlighted text wrapped in `⟦ ⟧`, since "which item is selected" usually lives only in color. `send` returns the screen once it settles, and `wait` blocks on a pattern, the screen going quiet, or exit. input typed into a shell pane is classified like a bash command when you press enter. **you can attach and watch, or take over**: `tmux -L tack-<session> attach -t t1`
-- **`grep` / `glob`**: ripgrep-shaped output, bounded, with a by-directory summary when there are too many matches
 - **`delegate`**: subagents with a clean context, a cheap model for exploring, and resumable with `continue_id`. read-only explorers fan out in parallel
-- **`todos`, `ask_user`, `send_to_user`**: a live checklist, structured questions, and verbatim mid-task messages to you
+- **`todos`, `ask_user`**: a live checklist, and structured questions for decisions that are yours
+- **`report_problem`** (headless runs only): the agent's way to say "this task or environment is broken" instead of guessing
 - **`memory`**: anthropic's `memory_20250818` (claude is trained on its protocol), mapped to `/memories/user/` (about you, across projects) and `/memories/project/` (this workspace)
-- **`web_search` / `web_fetch`**: anthropic server tools; no client code involved
+- **`web_search` / `web_fetch`**: anthropic server tools, deferred behind tool search, so they cost nothing until the agent looks for them
 - **mcp**: local stdio servers. their tools are `defer_loading`'d behind tool search, so 50 MCP tools don't flood the context or bust the cache
 
 every result follows one house style: workspace-relative paths, bracketed footers, explicit empty results, and errors written as `Error: … / Next: …`.
@@ -92,6 +92,25 @@ every result follows one house style: workspace-relative paths, bracketed footer
 ### 5. receipts, not vibes
 
 at the end of every turn tack prints what *actually* happened: files changed (from the checkpoint diff, so shell edits count), commands run with their exit codes, cost, tokens and cache hit rate. the model is told the receipt exists so it doesn't recite diffs at you.
+
+### 6. lean by measurement
+
+tack follows anthropic's "unhobbling agent harnesses" guidance and was audited with `/claude-api harness-audit` + `prompt-audit`. what that means in practice:
+
+- **no rituals in the prompt**: no "verify your work", no fixed process steps, no boosters, no plan check-ins or "say something" nudges. the system prompt is ~580 tokens of facts and boundaries, and depth is controlled with `effort` (default `medium`, opus 5.5's documented default)
+- **few, general tools**: search goes through `bash` (`rg`, `fd`); no overlapping `glob`/`grep` (`"searchTools": true` brings them back) and no messaging tool
+- **every token on every request is measured** with `count_tokens`. the web tools use the basic variants deferred behind tool search instead of the dynamic-filtering pair (~6.7k on every request, deferred or not)
+- **memory is inlined** into the first message, so there's no `memory view` round trip at the start of each session, and the `memory` tool itself (1.4k tokens when loaded) is deferred: it's found through tool search when there's something to save
+- **tool output is shaped for tokens**: `term send` returns only the rows that changed, and bash keeps 6KB head + 10KB tail with the rest spilled to a file
+- **real limits are shown**: subagents are told their turn limit; nothing hidden cuts them off
+
+| per request, fresh session (count_tokens, opus 5.5) | before | after |
+|---|---|---|
+| system prompt | 1,619 | 584 |
+| loaded tool definitions | 7,076 | 3,869 |
+| web + memory (now deferred) + tool search | 8,169 | 1,992 |
+| first-message preamble | 12,856 | 519 |
+| **total** | **29,720** | **6,964** (−77%) |
 
 ## install
 
@@ -128,7 +147,7 @@ in the repl: type while claude works and your message reaches it at its next ste
 ```json
 {
   "model": "claude-opus-5-5",
-  "effort": "high",
+  "effort": "medium",
   "speed": "standard",
   "reviewerModel": "claude-sonnet-5-5",
   "exploreModel": "claude-haiku-5-5",
@@ -144,7 +163,7 @@ in the repl: type while claude works and your message reaches it at its next ste
 
 a repo's `.tack/config.json` can only set safe keys: model, effort, `permissionMode` (tighten only), and deny/ask rules. its allow rules and `mcpServers` are ignored until you add the workspace to `trustedProjects` in your own config, so a cloned repo can't pre-approve commands or start processes.
 
-instructions are read from `AGENTS.md`, `TACK.md` and `CLAUDE.md`, from the workspace up to `$HOME`, plus `~/.config/tack/AGENTS.md` and `~/.claude/CLAUDE.md` (`includeGlobalInstructions`).
+instructions are read from `AGENTS.md`, `TACK.md` and `CLAUDE.md`, from the workspace up to `$HOME`, plus `~/.config/tack/AGENTS.md`. `~/.claude/CLAUDE.md` is only loaded with `"includeGlobalInstructions": true`; it tends to be long and mostly irrelevant to one task, so keep a short tack-specific one instead.
 
 data lives in `~/.local/share/tack/`: `sessions/` (append-only jsonl transcripts), `checkpoints/` (shadow git repos), `memories/`, and `scratch/`.
 
@@ -164,7 +183,7 @@ src/
   models.ts       model discovery + fast-mode probing, cached per credential
   shellclass.ts   classifies shell commands by effect
   mcp.ts          stdio mcp client -> deferred tools
-  tools/          fs (read/glob/grep/edit/write), shell (bash/job), term (tmux ptys), agentic (todos/ask/delegate/memory)
+  tools/          fs (read/edit/write), shell (bash/job), term (tmux ptys), agentic (todos/ask/delegate/memory), report
   ui/             scrollback-native terminal repl, renderer, headless runner
 research/         what this design is based on
 test/             node:test suites (npm test), incl. a fake streaming client for the loop

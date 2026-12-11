@@ -240,3 +240,21 @@ describe('review mode in the agent', () => {
     assert.match(g.agent.setSpeed('fast') ?? '', /doesn't support fast mode/)
   })
 })
+
+describe('preamble memory', () => {
+  test('small memory stores are inlined; big ones are listed', async () => {
+    const { renderMemory } = await import('../src/prompt.ts')
+    const { writeFileSync, mkdirSync } = await import('node:fs')
+    const d = mkdtempSync(join(tmpdir(), 'tack-mem-'))
+    const user = join(d, 'u')
+    const project = join(d, 'p')
+    mkdirSync(user, { recursive: true })
+    mkdirSync(project, { recursive: true })
+    assert.match(renderMemory({ user, project }), /empty: nothing saved yet/)
+    writeFileSync(join(user, 'prefs.md'), 'likes tabs\n')
+    const small = renderMemory({ user, project })
+    assert.match(small, /<file path="\/memories\/user\/prefs.md">\nlikes tabs\n<\/file>/)
+    writeFileSync(join(project, 'big.md'), 'x'.repeat(7000))
+    assert.match(renderMemory({ user, project }), /too large to inline[\s\S]*\/memories\/project\/big.md \(7000 bytes\)/)
+  })
+})

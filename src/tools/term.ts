@@ -412,6 +412,25 @@ export function renderScreen(t: Term, s: Screen, note?: string): string {
   return `${header}\n${body}${blank > 0 && s.text ? `\n[rows ${rows.length + 1}-${t.rows} blank]` : ''}`
 }
 
+/**
+ * the screen relative to what the model last saw: only the rows that changed (a keypress
+ * usually touches a few), or the whole screen when most of it changed or it never saw one
+ */
+export function renderDelta(t: Term, s: Screen, seen: string, note?: string): string {
+  if (!seen) return renderScreen(t, s, note)
+  const now = s.text.split('\n')
+  const was = seen.split('\n')
+  const changed: number[] = []
+  for (let r = 0; r < Math.max(now.length, was.length); r++) if ((now[r] ?? '') !== (was[r] ?? '')) changed.push(r)
+  const used = Math.max(now.filter((l) => l.trim()).length, 1)
+  if (changed.length > Math.max(4, used * 0.6)) return renderScreen(t, s, note)
+  const state = s.dead ? `exited ${s.exitStatus ?? '?'}` : 'running'
+  const what = changed.length ? `${changed.length} row${changed.length === 1 ? '' : 's'} changed; snapshot shows the whole screen` : 'screen unchanged'
+  const header = `[term ${t.id} · ${t.command.length > 60 ? t.command.slice(0, 57) + '…' : t.command} · ${t.cols}x${t.rows} · ${state} · cursor row ${s.cursorRow} col ${s.cursorCol} · ${[note, what].filter(Boolean).join(' · ')}]`
+  const w = String(Math.max(now.length, was.length, 1)).length
+  return [header, ...changed.map((r) => `${String(r + 1).padStart(w)}│${now[r] ?? ''}`)].join('\n')
+}
+
 interface TermInput {
   action: 'start' | 'send' | 'snapshot' | 'wait' | 'kill' | 'list'
   id?: string
@@ -490,35 +509,32 @@ export function termTool(tm: TerminalManager): ToolSpec<TermInput> {
 
   return {
     name: 'term',
-    description: `Interactive terminals you can see and type into, for anything that draws a screen or waits for input: TUI apps you're building or testing, REPLs, debuggers, installers that prompt, ssh sessions. Each terminal is a real pty (default 120x40) in a private tmux server.
-
-actions:
-- start {command, cwd?, cols?, rows?}: launch and return the first screen.
-- send {id, text?, keys?, repeat?, interval_ms?}: type text literally, then press keys in order (names: enter, esc, tab, shift-tab, backspace, delete, up, down, left, right, home, end, pageup, pagedown, space, f1-f12, ctrl-c, ctrl-d, alt-x, …). repeat does it n times, interval_ms apart (e.g. mash space 40 times, 30ms apart). Returns the screen once it settles, or after ~1.5s if it keeps changing (animations).
-- snapshot {id, scrollback?, frames?, interval_ms?, ansi?}: the current screen. frames samples it n times, interval_ms apart, to watch something move: the first frame in full, then only the rows that changed. ansi shows the raw colour codes. scrollback adds history above the screen.
-- wait {id, pattern?, timeout?, quiet_ms?}: block until a regex appears on screen, the screen is quiet for quiet_ms, or the program exits (timeout in seconds, default 30). Use this instead of repeated snapshots.
-- kill {id}, list.
-
-Screens come back as numbered rows; highlighted text (reverse video, background colour) is wrapped in ⟦ ⟧, since selection often lives only in colour. id can be left out when only one terminal is open. Programs keep running between calls, and the final screen and exit status stay readable after they exit. Use this rather than running tmux yourself from bash: it never touches the user's own tmux sessions. The user can attach to watch or type, so the screen can change between your calls. What you type into an interactive shell and run with enter is checked like a bash command; prefer bash for plain commands and job for servers and logs.`,
+    description: `A real terminal (pty in a private tmux, default 120x40) you can see and type into: TUIs, REPLs, debuggers, prompts. Screens come back as numbered rows; highlighted text (reverse video or background colour, often how selection is shown) is wrapped in ⟦ ⟧.
+- start {command, cwd?, cols?, rows?}: launch; returns the first screen.
+- send {text?, keys?, repeat?, interval_ms?}: type text, then press keys (enter, esc, tab, up, ctrl-c, alt-x, f5, …), repeat times. Returns the rows that changed since you last saw the screen, once it settles (or after ~1.5s if it keeps moving).
+- snapshot {frames?, interval_ms?, scrollback?, ansi?}: the full screen. frames samples it repeatedly (later frames show only changed rows); ansi shows raw colour codes.
+- wait {pattern?, timeout?, quiet_ms?}: until a regex appears on screen, it goes quiet, or the program exits.
+- kill, list. id can be left out when one terminal is open.
+Programs keep running between calls, and the final screen and exit status stay readable after exit. The user can attach and type too. A line run in a shell pane is checked like a bash command.`,
     input_schema: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['start', 'send', 'snapshot', 'wait', 'kill', 'list'] },
-        id: { type: 'string', description: 'terminal id from start, e.g. "t1"' },
-        command: { type: 'string', description: 'start: the command to run (e.g. "npm run tui", "python3", "bash")' },
-        cwd: { type: 'string', description: 'start: directory to run in (workspace-relative or absolute). default: workspace root' },
+        id: { type: 'string' },
+        command: { type: 'string' },
+        cwd: { type: 'string' },
         cols: { type: 'integer', minimum: 20, maximum: 300 },
         rows: { type: 'integer', minimum: 5, maximum: 100 },
-        text: { type: 'string', description: 'send: typed literally (no key names), before keys' },
-        keys: { type: 'array', items: { type: 'string' }, description: 'send: keys to press after text, in order' },
-        pattern: { type: 'string', description: 'wait: regex to look for on screen' },
-        timeout: { type: 'number', minimum: 0.1, maximum: 600, description: 'wait: seconds (default 30)' },
-        quiet_ms: { type: 'integer', minimum: 50, maximum: 60000, description: 'wait/send: how long the screen must stay unchanged to count as settled' },
+        text: { type: 'string', description: 'typed literally' },
+        keys: { type: 'array', items: { type: 'string' } },
+        pattern: { type: 'string' },
+        timeout: { type: 'number', minimum: 0.1, maximum: 600, description: 'seconds (default 30)' },
+        quiet_ms: { type: 'integer', minimum: 50, maximum: 60000 },
         scrollback: { type: 'integer', minimum: 1, maximum: 5000 },
-        repeat: { type: 'integer', minimum: 1, maximum: 500, description: 'send: do it this many times' },
-        interval_ms: { type: 'integer', minimum: 0, maximum: 5000, description: 'send: pause between repeats (default 50). snapshot: gap between frames (default 200)' },
-        frames: { type: 'integer', minimum: 1, maximum: 30, description: 'snapshot: sample the screen this many times' },
-        ansi: { type: 'boolean', description: 'snapshot: show raw colour/style escape codes (as ␛[…m)' },
+        repeat: { type: 'integer', minimum: 1, maximum: 500 },
+        interval_ms: { type: 'integer', minimum: 0, maximum: 5000, description: 'between repeats (default 50) or frames (default 200)' },
+        frames: { type: 'integer', minimum: 1, maximum: 30 },
+        ansi: { type: 'boolean' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -597,10 +613,10 @@ Screens come back as numbered rows; highlighted text (reverse video, background 
               t.lineUnknown = after.unknown
             }
             const s = await tm.settle(t.id, i.quiet_ms ?? 300, 1500, ctx.signal)
-            const changed = s.text !== (before?.text ?? '')
+            const seen = t.lastScreen
             t.lastScreen = s.text
-            const note = !changed ? 'screen unchanged' : !s.settled ? 'still changing after 1.5s (animated?); this is the latest frame, use snapshot with frames to watch it' : undefined
-            return { content: renderScreen(t, s, [repeat > 1 ? `sent ×${repeat}` : '', note ?? ''].filter(Boolean).join(' · ') || undefined) }
+            const note = s.text !== (before?.text ?? '') && !s.settled ? 'still changing after 1.5s (animated?); use snapshot with frames to watch it' : undefined
+            return { content: renderDelta(t, s, seen, [repeat > 1 ? `sent ×${repeat}` : '', note ?? ''].filter(Boolean).join(' · ') || undefined) }
           }
           case 'snapshot': {
             const t = need(i)

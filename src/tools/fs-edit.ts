@@ -102,9 +102,9 @@ async function stillLocal(input: { path: string }, ctx: ToolContext): Promise<To
 const editItemSchema = {
   type: 'object' as const,
   properties: {
-    old_string: { type: 'string' as const, description: 'Exact text to replace, copied from the file without the line-number prefix. Must match one place unless replace_all is true; include a few surrounding lines to make it unique.' },
-    new_string: { type: 'string' as const, description: 'Replacement text. An empty string deletes old_string.' },
-    replace_all: { type: 'boolean' as const, description: 'Replace every occurrence instead of requiring exactly one. Default false.' },
+    old_string: { type: 'string' as const, description: 'without the line-number prefix' },
+    new_string: { type: 'string' as const },
+    replace_all: { type: 'boolean' as const },
   },
   required: ['old_string', 'new_string'],
   additionalProperties: false,
@@ -119,17 +119,17 @@ export function editTool(): ToolSpec<EditInput> {
     name: 'edit',
     aliases: { file_path: 'path', old_str: 'old_string', new_str: 'new_string' },
     description:
-      'Change an existing file by exact string replacement. Pass edits: [{old_string, new_string, replace_all?}]; they apply in order (each sees the result of the previous) and all-or-nothing, with one write at the end. ' +
-      'old_string must match the file exactly, whitespace included, and in one place unless replace_all is set. Small slips (pasted line-number prefixes, trailing whitespace, different indentation) are forgiven when the loose match is unique, and the result says which fix was used; if the file changed since you last read it, only exact matches are accepted. ' +
-      'You don\'t have to read a file before editing it. The result shows each changed region with line numbers, so there\'s no need to re-read to check. To create a file or rewrite one wholesale, use write.',
+      'Replace exact text in an existing file. edits [{old_string, new_string, replace_all?}] apply in order, all or nothing. ' +
+      'old_string must match exactly and only once (unless replace_all). Near misses (line-number prefixes, trailing whitespace, indentation) are accepted when the loose match is unique, and the result says so; if the file changed since you last saw it, only exact matches apply. ' +
+      'No prior read needed; the result shows the changed regions with line numbers. Use write to create or replace whole files.',
     input_schema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'File to change (workspace-relative or absolute). It must exist; use write to create files.' },
-        edits: { type: 'array', minItems: 1, items: editItemSchema, description: 'Replacements, applied in order, all-or-nothing.' },
-        old_string: { type: 'string', description: 'Shorthand for a single edit: same as edits[0].old_string.' },
-        new_string: { type: 'string', description: 'Shorthand for a single edit: same as edits[0].new_string.' },
-        replace_all: { type: 'boolean', description: 'Shorthand for a single edit: same as edits[0].replace_all.' },
+        path: { type: 'string' },
+        edits: { type: 'array', minItems: 1, items: editItemSchema },
+        old_string: { type: 'string', description: 'shorthand for a single edit' },
+        new_string: { type: 'string' },
+        replace_all: { type: 'boolean' },
       },
       required: ['path'],
       additionalProperties: false,
@@ -740,7 +740,7 @@ export function writeTool(): ToolSpec<WriteInput> {
     aliases: { file_text: 'content', contents: 'content', file_path: 'path' },
     description:
       'Create a file, or replace a whole file\'s contents. Parent directories are created. To change part of an existing file, use edit. ' +
-      'Overwriting a non-empty file requires that you have seen its current contents (read or wrote it in this session, and it hasn\'t changed since); otherwise the call is refused so you can\'t discard work you haven\'t seen.',
+      "Overwriting a non-empty file needs its current contents to have been seen this session (read, printed with cat/head in bash, or written by you, and unchanged since); otherwise the call is refused so nothing you haven't seen is discarded.",
     input_schema: {
       type: 'object',
       properties: {

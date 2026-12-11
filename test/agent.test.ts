@@ -395,3 +395,14 @@ describe('exclusive calls', () => {
     assert.deepEqual(log.slice(2, 4).sort(), ['start look', 'start peek'], 'the plain reads still run together')
   })
 })
+
+describe('empty replies', () => {
+  test('an end_turn with nothing said is not committed; the user message stays', async () => {
+    const thinkingOnly = { type: 'thinking', thinking: '', signature: 's' }
+    const { agent, transcript, events } = setup({ script: [msg([thinkingOnly] as never, 'end_turn')] })
+    const r = await agent.runTurn('hello?')
+    assert.equal(r.stopReason, 'empty')
+    assert.deepEqual(transcript.messages.map((m) => m.role), ['user'])
+    assert.ok(events.some((e) => e.type === 'notice' && /without saying anything/.test(e.text)))
+  })
+})

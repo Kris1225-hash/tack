@@ -8,8 +8,9 @@ import { StringDecoder } from 'node:string_decoder'
 /** spill files and job logs stop growing here (per command / per job) */
 export const SPILL_CAP_BYTES = 64 * 1024 * 1024
 
-export const HEAD_BYTES = 16 * 1024
-export const TAIL_BYTES = 16 * 1024
+// ~1.5k + ~2.5k tokens: errors cluster at the end, so the tail gets more. the full output is spilled to a file
+export const HEAD_BYTES = 6 * 1024
+export const TAIL_BYTES = 10 * 1024
 export const LINE_CAP = 2000
 
 // csi, osc (bel or st terminated), dcs/pm/apc strings, two-char escapes, 8-bit csi

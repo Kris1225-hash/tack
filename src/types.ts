@@ -322,6 +322,8 @@ export interface TackConfig {
   speed: 'standard' | 'fast'
   /** workspaces whose .tack/config.json may start mcp servers and add allow rules */
   trustedProjects: string[]
+  /** also offer the glob/grep tools (off: bash with rg/fd covers them, and every tool costs tokens on every request) */
+  searchTools: boolean
   /** where sessions, memories and checkpoints live */
   dataDir: string
 }

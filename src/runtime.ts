@@ -15,7 +15,8 @@ import { connectMcp } from './mcp.ts'
 import { PermissionPolicy } from './policy.ts'
 import { buildPreamble, buildSubagentSystem, buildSystem } from './prompt.ts'
 import { Transcript, fingerprint } from './transcript.ts'
-import { askUserTool, delegateTool, memoryTool, sendToUserTool, todosTool } from './tools/agentic.ts'
+import { askUserTool, delegateTool, memoryTool, todosTool } from './tools/agentic.ts'
+import { reportProblemTool } from './tools/report.ts'
 import { FileLedgerImpl, fsTools } from './tools/fs.ts'
 import { ProcessManager, shellTools } from './tools/shell.ts'
 import { TerminalManager, termTool } from './tools/term.ts'
@@ -96,7 +97,7 @@ export function toolDefinitions(specs: ToolSpec[], config: TackConfig): BetaTool
   const defs: BetaToolUnion[] = []
   for (const s of specs) {
     if (s.definition) {
-      defs.push(s.definition)
+      defs.push(s.deferLoading ? ({ ...s.definition, defer_loading: true } as BetaToolUnion) : s.definition)
       continue
     }
     const def: Anthropic.Beta.Messages.BetaTool = {
@@ -109,10 +110,14 @@ export function toolDefinitions(specs: ToolSpec[], config: TackConfig): BetaTool
     defs.push(def)
   }
   if (config.webTools) {
-    defs.push({ type: 'web_search_20260318', name: 'web_search', max_uses: 8 } as BetaToolUnion)
-    defs.push({ type: 'web_fetch_20260318', name: 'web_fetch', max_uses: 12 } as BetaToolUnion)
+    // measured with count_tokens: the dynamic-filtering pair (_20260318) costs ~6.7k tokens on
+    // EVERY request (it provisions a code-execution sandbox, deferred or not); the basic pair,
+    // deferred behind tool search, costs ~1.8k. most turns never touch the web, so basic wins.
+    // fetched pages are capped so one big doc can't flood the context
+    defs.push({ type: 'web_search_20250305', name: 'web_search', max_uses: 8, defer_loading: true } as BetaToolUnion)
+    defs.push({ type: 'web_fetch_20250910', name: 'web_fetch', max_uses: 12, max_content_tokens: 10_000, defer_loading: true } as BetaToolUnion)
   }
-  if (specs.some((s) => s.deferLoading)) {
+  if (config.webTools || specs.some((s) => s.deferLoading)) {
     defs.push({ type: 'tool_search_tool_bm25_20251119', name: 'tool_search_tool_bm25' } as BetaToolUnion)
   }
   return defs
@@ -182,14 +187,17 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
   for (const e of mcp?.errors ?? []) emit({ type: 'notice', agentId: 'main', level: 'warn', text: e })
   for (const w of configWarnings) emit({ type: 'notice', agentId: 'main', level: 'warn', text: w })
   const specs: ToolSpec[] = [
-    ...fsTools(),
+    // glob/grep overlap bash (rg, fd); they're kept only for configs that ask for them
+    ...fsTools().filter((t) => config.searchTools || (t.name !== 'glob' && t.name !== 'grep')),
     ...shellTools(procs),
     ...(terms ? [termTool(terms)] : []),
     todosTool(),
     askUserTool(),
-    sendToUserTool(),
     delegateTool(),
-    memoryTool(memoryDirs),
+    // ~1.4k tokens on every request if loaded; its contents are already inlined in the first
+    // message, so it's only needed to save, which tool search covers
+    { ...memoryTool(memoryDirs), deferLoading: true },
+    ...(opts.autonomous ? [reportProblemTool()] : []),
     ...(mcp?.tools ?? []),
   ]
 
@@ -261,7 +269,9 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
       signal.addEventListener('abort', onAbort, { once: true })
       try {
         const first = child.transcript.length === 0
-        const brief = first ? `${buildPreamble({ root, cwd, scratchDir, includeGlobal: false })}\n\n<task>\n${task}\n</task>` : task
+        const cap = kind === 'explore' ? 40 : 80
+        const limits = `limits: this task ends after ${cap} model turns (a hard stop); report what you have before then`
+        const brief = first ? `${buildPreamble({ root, cwd, scratchDir, includeGlobal: false, limits })}\n\n<task>\n${task}\n</task>` : task
         const before = { rounds: child.rounds, tools: child.toolCalls }
         const { stopReason, text } = await child.runTurn(brief)
         // job events that landed during its final request would be stranded in a finished agent
@@ -378,7 +388,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
         content.push({ type: 'image', source: { type: 'base64', media_type: media, data: readFileSync(img).toString('base64') } })
       }
       if (agent.transcript.length === 0) {
-        content.unshift({ type: 'text', text: buildPreamble({ root, cwd, scratchDir, includeGlobal: config.includeGlobalInstructions }) })
+        content.unshift({ type: 'text', text: buildPreamble({ root, cwd, scratchDir, includeGlobal: config.includeGlobalInstructions, memory: memoryDirs }) })
       }
       content.push({ type: 'text', text })
       const turn = agent.runTurn(content.length === 1 ? text : content)

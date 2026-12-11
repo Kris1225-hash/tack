@@ -160,3 +160,19 @@ describe('apps vs repls, and keystroke ordering (from the live spin.mjs run)', {
     assert.notEqual(run.effect, 'read')
   })
 })
+
+describe('token-efficient sends', () => {
+  test('a send shows only the rows that changed since the model last looked', async () => {
+    const { renderDelta } = await import('../src/tools/term.ts')
+    const t = { id: 't1', command: 'app', cols: 40, rows: 10 } as never
+    const screen = (text: string) => ({ text, cursorRow: 1, cursorCol: 1, dead: false, exitStatus: null, title: '' })
+    const before = 'title\n  apples\n⟦> bananas⟧\n  cherries\nfooter'
+    const after = 'title\n  apples\n  bananas\n⟦> cherries⟧\nfooter'
+    const out = renderDelta(t, screen(after), before)
+    assert.match(out, /2 rows changed/)
+    assert.match(out, /3│  bananas\n4│⟦> cherries⟧$/)
+    assert.doesNotMatch(out, /title|footer|apples/)
+    assert.match(renderDelta(t, screen(before), before), /screen unchanged\]$/)
+    assert.match(renderDelta(t, screen(after), ''), /title/, 'never seen: the full screen')
+  })
+})

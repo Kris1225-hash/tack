@@ -92,27 +92,24 @@ export function askUserTool(): ToolSpec<AskInput> {
   return {
     name: 'ask_user',
     description:
-      "Ask the user a question and wait for the answer. Use it when a decision is theirs to make or you are blocked; offer 2-4 concrete options when you can (they can still type their own answer unless allow_other is false). Don't use it to ask permission for routine steps in the task you were given. Returns the option label(s) they chose or what they wrote. If nobody is there to answer, you'll be told to decide yourself.",
+      "Ask the user a question and wait: for decisions that are theirs, or when you're blocked; not for routine permission. Offer 2-4 options when you can (they can type their own unless allow_other is false). Returns their choice or text; if nobody is there, you're told to decide.",
     input_schema: {
       type: 'object',
       properties: {
-        question: { type: 'string', minLength: 1, description: 'one clear question, with any context needed to answer it' },
+        question: { type: 'string', minLength: 1 },
         options: {
           type: 'array',
           minItems: 2,
           maxItems: 4,
           items: {
             type: 'object',
-            properties: {
-              label: { type: 'string', minLength: 1, description: 'short choice text; put "(Recommended)" on the one you favor' },
-              description: { type: 'string', description: 'what this choice means or costs' },
-            },
+            properties: { label: { type: 'string', minLength: 1 }, description: { type: 'string' } },
             required: ['label'],
             additionalProperties: false,
           },
         },
-        multi_select: { type: 'boolean', description: 'let the user pick more than one option (default false)' },
-        allow_other: { type: 'boolean', description: 'let the user type their own answer (default true)' },
+        multi_select: { type: 'boolean' },
+        allow_other: { type: 'boolean' },
       },
       required: ['question'],
       additionalProperties: false,
@@ -214,22 +211,17 @@ export function delegateTool(): ToolSpec<DelegateInput> {
 
   return {
     name: 'delegate',
-    description: [
-      'Hand a self-contained task to a subagent with a fresh context; its final report comes back as the result.',
-      'kind "explore" (default) is read-only: it can read files and run read-only commands. Several explore calls in the same response run in parallel, so fan out independent questions at once.',
-      'kind "work" can also edit files; its changes are checkpointed like yours, and work subagents run one at a time.',
-      'The subagent sees only `task`, none of this conversation: put in the goal, the relevant context and paths, constraints and what not to touch, and what its report should contain.',
-      'speed "fast" uses a cheaper, quicker model, good for reading-heavy lookups.',
-      'To ask a finished subagent a follow-up, pass its id (from the result footer) as continue_id with the follow-up as task; it keeps its context.',
-      'Not worth it for something you can do in a few tool calls yourself.',
-    ].join(' '),
+    description:
+      'Hand a self-contained task to a subagent with a fresh context; its final report is the result. It sees only `task`, so include the goal, relevant paths and context, constraints, and what to report. ' +
+      'kind explore (default) is read-only, and several in one response run in parallel. kind work can edit (checkpointed), one at a time. speed fast uses a cheaper model for reading-heavy lookups. ' +
+      'continue_id (from a result footer) sends a follow-up to a finished subagent, which keeps its context.',
     input_schema: {
       type: 'object',
       properties: {
-        task: { type: 'string', minLength: 1, description: 'the full brief: goal, context, constraints, what to report' },
-        kind: { type: 'string', enum: ['explore', 'work'], description: 'explore = read-only, parallel (default); work = may edit, one at a time' },
-        speed: { type: 'string', enum: ['fast', 'default'], description: 'fast = cheaper model for simple reading-heavy work (default "default")' },
-        continue_id: { type: 'string', description: 'id of a finished subagent to follow up with, e.g. "sub-3"' },
+        task: { type: 'string', minLength: 1 },
+        kind: { type: 'string', enum: ['explore', 'work'] },
+        speed: { type: 'string', enum: ['fast', 'default'] },
+        continue_id: { type: 'string' },
       },
       required: ['task'],
       additionalProperties: false,
