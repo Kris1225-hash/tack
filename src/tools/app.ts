@@ -100,14 +100,12 @@ export class AppSession {
   async uiPid(): Promise<number> {
     const c = this.current!
     if (c.platform === 'macos') return c.pid
-    const r = await run('pgrep', ['-x', 'Simulator'])
-    const pid = Number(r.out.trim().split('\n')[0])
+    const pid = await simHostPid()
     if (pid) return pid
-    const dev = (await run('xcode-select', ['-p'])).out.trim()
-    if (!existsSync(join(dev, 'Applications', 'Simulator.app'))) {
-      throw new Error("this Xcode has no Simulator.app (its simulators run headless), and tack reads an iOS app's ui through that window, so snapshot, tap, type and swipe can't reach iOS apps here. screenshot still works")
+    if (!(await simHostApp())) {
+      throw new Error("tack can't find the app that shows simulator windows (Simulator.app, or DeviceHub.app from Xcode 27), and it reads an iOS app's ui through that window, so snapshot, tap, type and swipe can't reach iOS apps here. screenshot still works")
     }
-    throw new Error('the Simulator app is not running, so the iOS ui can not be read (launch again)')
+    throw new Error("the simulator window isn't open (DeviceHub / Simulator isn't running), so the iOS ui can't be read: launch again")
   }
 
   /** AX json → AxNode, keeping only the device window for ios */
@@ -258,13 +256,34 @@ export function pickDevice(devs: SimDevice[]): SimDevice | undefined {
   return devs.filter((d) => d.state === 'Booted' && plain(d)).sort(newest)[0] ?? devs.filter(plain).sort(newest)[0] ?? devs.filter((d) => /iPhone/.test(d.name)).sort(newest)[0]
 }
 
-/** Simulator.app lives inside Xcode, where launch services may not look */
-async function openSimulator(udid: string): Promise<void> {
+/** the app that shows simulator windows: Simulator.app up to Xcode 26, DeviceHub.app (com.apple.dt.Devices) from Xcode 27 */
+const SIM_HOSTS = [
+  { process: 'DeviceHub', path: (dev: string) => join(dirname(dev), 'Applications', 'DeviceHub.app') },
+  { process: 'Simulator', path: (dev: string) => join(dev, 'Applications', 'Simulator.app') },
+]
+
+async function simHostApp(): Promise<{ process: string; path: string } | null> {
   const dev = (await run('xcode-select', ['-p'])).out.trim()
-  const app = join(dev, 'Applications', 'Simulator.app')
-  await run('open', [existsSync(app) ? app : '-a', ...(existsSync(app) ? [] : ['Simulator']), '--args', '-CurrentDeviceUDID', udid])
+  for (const h of SIM_HOSTS) if (existsSync(h.path(dev))) return { process: h.process, path: h.path(dev) }
+  return null
+}
+
+/** the running simulator host's pid, or 0 */
+async function simHostPid(): Promise<number> {
+  for (const h of SIM_HOSTS) {
+    const pid = Number((await run('pgrep', ['-x', h.process])).out.trim().split('\n')[0])
+    if (pid) return pid
+  }
+  return 0
+}
+
+/** it lives inside Xcode, where launch services may not look, so it's opened by path */
+async function openSimulator(udid: string): Promise<void> {
+  const host = await simHostApp()
+  if (!host) return
+  await run('open', [host.path, '--args', '-CurrentDeviceUDID', udid])
   for (let i = 0; i < 40; i++) {
-    if ((await run('pgrep', ['-x', 'Simulator'])).out.trim()) return
+    if (await simHostPid()) return
     await new Promise((r) => setTimeout(r, 250))
   }
 }
@@ -308,7 +327,7 @@ export function appTool(session: AppSession, procs: ProcessManager): ToolSpec<Ap
 - launch {platform, app?, device?}: install and start the last build (or an .app path) in a simulator, booting it if needed, or on this Mac.
 - snapshot {find?}: the running app's accessibility tree with refs: [4] button "Save". tap {ref} | type {text, ref?} | swipe {direction, ref?} | press {key}: returns what changed.
 - screenshot (when layout matters), stop.
-Reading or driving the UI needs the Accessibility permission for the terminal (and Simulator.app for iOS); simulator screenshots work without either.`,
+Reading or driving the UI needs the Accessibility permission for the terminal; simulator screenshots work without it.`,
     input_schema: {
       type: 'object',
       properties: {
