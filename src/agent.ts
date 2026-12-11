@@ -13,6 +13,18 @@ import type { BetaMessageStream } from '@anthropic-ai/sdk/lib/BetaMessageStream'
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import type { Classification as GuardCls } from './types.ts'
 
+/**
+ * what to do after a refusal. it comes from anthropic's api, not tack, and the session
+ * isn't broken: the history up to the refused reply is kept
+ */
+export function refusalHint(category?: string | null): string {
+  const resume = 'the session is fine: send a message (like "keep going") to pick up from before that reply, or /new to start over.'
+  if (category === 'reasoning_extraction') {
+    return `that check is anthropic's (it guards against harvesting model outputs), and hundreds of near-identical turns, like playing a game one move per call, can trip it. ${resume} for long repetitive loops, having the agent write a script that does the loop is cheaper and doesn't look like that.`
+  }
+  return `that came from anthropic's api, not tack. ${resume}`
+}
+
 /** 'catastrophic' (hard-deny list), 'privileged' (root / unparseable) or null */
 export function guardKind(cls: GuardCls): 'catastrophic' | 'privileged' | null {
   return cls.catastrophic ? 'catastrophic' : cls.privileged ? 'privileged' : null
@@ -269,6 +281,7 @@ export class Agent {
         if (msg.stop_reason === 'refusal') {
           const d = msg.stop_details
           this.#notice('error', `the model declined this request${d?.category ? ` (${d.category})` : ''}${d?.explanation ? `: ${d.explanation}` : ''}. nothing from that response was kept.`)
+          this.#notice('info', refusalHint(d?.category))
           break
         }
 

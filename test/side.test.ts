@@ -133,3 +133,11 @@ describe('subagents: the registry behind /subagents, and messages between agents
     assert.ok(rt.subagents()[0].activity.includes('← you: only count .ts files'))
   })
 })
+
+describe('refusals', () => {
+  test('a refusal says where it came from and how to carry on; the loop-harvesting one says why', async () => {
+    const { refusalHint } = await import('../src/agent.ts')
+    assert.match(refusalHint('reasoning_extraction'), /anthropic's[\s\S]*one move per call[\s\S]*keep going[\s\S]*write a script/)
+    assert.match(refusalHint(undefined), /anthropic's api, not tack[\s\S]*keep going/)
+  })
+})
