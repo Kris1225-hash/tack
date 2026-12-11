@@ -49,19 +49,27 @@ export function costOf(model: string, u: BetaUsage): number {
   const p = caps(model).price
   // with compaction/fallbacks the top-level numbers can describe only the last
   // iteration; when iterations are present they are the full bill
-  const parts: Array<{ in: number; out: number; read: number; write: number; model?: string | null }> = []
+  type Part = { in: number; out: number; read: number; write: number; write1h: number; model?: string | null }
+  type CacheCreation = { ephemeral_5m_input_tokens?: number; ephemeral_1h_input_tokens?: number } | null | undefined
+  // 1h-ttl cache writes bill at 2x base input, 5m writes at 1.25x
+  const split = (total: number, cc: CacheCreation) => {
+    const h = cc?.ephemeral_1h_input_tokens ?? 0
+    return { write: Math.max(0, total - h), write1h: h }
+  }
+  const parts: Part[] = []
   if (u.iterations?.length) {
     for (const it of u.iterations) {
       const m = 'model' in it ? (it.model as string | null) : null
-      parts.push({ in: it.input_tokens, out: it.output_tokens, read: it.cache_read_input_tokens ?? 0, write: it.cache_creation_input_tokens ?? 0, model: m })
+      const cc = 'cache_creation' in it ? (it.cache_creation as CacheCreation) : null
+      parts.push({ in: it.input_tokens, out: it.output_tokens, read: it.cache_read_input_tokens ?? 0, ...split(it.cache_creation_input_tokens ?? 0, cc), model: m })
     }
   } else {
-    parts.push({ in: u.input_tokens, out: u.output_tokens, read: u.cache_read_input_tokens ?? 0, write: u.cache_creation_input_tokens ?? 0 })
+    parts.push({ in: u.input_tokens, out: u.output_tokens, read: u.cache_read_input_tokens ?? 0, ...split(u.cache_creation_input_tokens ?? 0, u.cache_creation as CacheCreation) })
   }
   let usd = 0
   for (const part of parts) {
     const pp = part.model ? caps(part.model).price : p
-    usd += (part.in * pp.in + part.out * pp.out + part.read * pp.cacheRead + part.write * pp.cacheWrite) / 1e6
+    usd += (part.in * pp.in + part.out * pp.out + part.read * pp.cacheRead + part.write * pp.cacheWrite + part.write1h * pp.in * 2) / 1e6
   }
   usd += (u.server_tool_use?.web_search_requests ?? 0) * WEB_SEARCH_USD
   return usd

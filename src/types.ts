@@ -87,6 +87,8 @@ export interface Policy {
   decide(tool: string, input: unknown, cls: Classification, mode: PermissionMode): Verdict
   /** the user said "allow for this session": make similar calls pass without asking */
   remember(tool: string, input: unknown, cls: Classification): void
+  /** decide + say which rule or mode setting decided it (used in denial messages) */
+  evaluate?(tool: string, input: unknown, cls: Classification, mode: PermissionMode): { verdict: Verdict; reason: string }
 }
 
 export type ApprovalDecision =
@@ -122,7 +124,7 @@ export interface ToolSpec<I = any> {
   classify(input: I, ctx: ToolContext): Classification | Promise<Classification>
   run(input: I, ctx: ToolContext): Promise<ToolResult>
   /** one line for the ui, e.g. `read src/agent.ts:1-120`. falls back to the tool name */
-  summarize?(input: I): string
+  summarize?(input: I, ctx?: ToolContext): string
   /**
    * send this definition instead of {name, description, input_schema}. used for
    * anthropic-defined client tools like `memory_20250818`, whose schema the model already knows
@@ -174,6 +176,8 @@ export interface RestoreResult {
 /** shadow-git snapshots of the workspace. makes `local` effects undoable */
 export interface Checkpointer {
   readonly available: boolean
+  /** why checkpoints are off, for the ui */
+  readonly unavailableReason?: string | null
   /**
    * snapshot the whole workspace (respecting .gitignore). returns the checkpoint id;
    * when nothing changed since the previous snapshot it returns that snapshot's id
@@ -303,6 +307,7 @@ export interface TurnReceipt {
   inputTokens: number
   outputTokens: number
   cacheReadTokens: number
+  cacheWriteTokens: number
   ms: number
   checkpoint: string | null
 }

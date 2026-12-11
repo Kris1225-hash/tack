@@ -15,6 +15,7 @@ import { Transcript, fingerprint } from './transcript.ts'
 import { askUserTool, delegateTool, memoryTool, sendToUserTool, todosTool } from './tools/agentic.ts'
 import { FileLedgerImpl, fsTools } from './tools/fs.ts'
 import { ProcessManager, shellTools } from './tools/shell.ts'
+import { TerminalManager, termTool } from './tools/term.ts'
 import type {
   AgentEvent,
   BetaToolUnion,
@@ -118,8 +119,11 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
   // generous retries: a short overload shouldn't end a long turn (or orphan its jobs)
   const client = opts.client ?? new Anthropic({ maxRetries: 8 })
   const listeners = new Set<(ev: AgentEvent) => void>()
+  // events emitted before the ui subscribes (startup notices) are held, not lost
+  let early: AgentEvent[] | null = []
   const emit = (ev: AgentEvent) => {
-    for (const l of listeners) l(ev)
+    if (early) early.push(ev)
+    else for (const l of listeners) l(ev)
   }
 
   // ---- session identity + storage
@@ -145,16 +149,28 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
   const files = new FileLedgerImpl(root)
   const checkpoints = new ShadowGitCheckpointer(root, join(config.dataDir, 'checkpoints', projectSlug(root)))
   await checkpoints.init().catch(() => {})
+  if (!checkpoints.available) {
+    emit({ type: 'notice', agentId: 'main', level: 'warn', text: `undo is off for this session: ${checkpoints.unavailableReason ?? 'checkpoints unavailable'}. file changes still go through permissions, but /undo can't roll them back.` })
+  }
   const policy = new PermissionPolicy(root, config.shellRules)
   let mainAgent: Agent | null = null
-  const procs = new ProcessManager({ root, scratchDir, remind: (text) => mainAgent?.remind(text) })
+  // job events go to the agent that started the job; if that subagent already finished, to main
+  const routeReminder = (text: string, agentId: string) => {
+    const child = agentId === 'main' ? undefined : children.get(agentId)?.agent
+    if (child?.busy) child.remind(text)
+    else mainAgent?.remind(child ? `(from ${agentId}'s background job) ${text}` : text)
+  }
+  const procs = new ProcessManager({ root, scratchDir, remind: routeReminder })
+  // interactive terminals need tmux; the tool is declared only when it's there (the set is frozen per session)
+  const terms = TerminalManager.available() ? new TerminalManager({ root, sessionId, scratchDir }) : null
 
   // ---- tools
   const mcp = opts.noMcp || Object.keys(config.mcpServers).length === 0 ? null : await connectMcp(config.mcpServers, { root })
-  for (const e of mcp?.errors ?? []) queueMicrotask(() => emit({ type: 'notice', agentId: 'main', level: 'warn', text: e }))
+  for (const e of mcp?.errors ?? []) emit({ type: 'notice', agentId: 'main', level: 'warn', text: e })
   const specs: ToolSpec[] = [
     ...fsTools(),
     ...shellTools(procs),
+    ...(terms ? [termTool(terms)] : []),
     todosTool(),
     askUserTool(),
     sendToUserTool(),
@@ -263,9 +279,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
       join(sessionsDir(config, root), `${sessionId}.jsonl`),
     )
   } else if (fingerprint(transcript.header.tools) !== fingerprint(toolDefs)) {
-    queueMicrotask(() =>
-      emit({ type: 'notice', agentId: 'main', level: 'info', text: "tack's tool set changed since this session started; keeping the session's original tool definitions so the cache and thinking stay valid." }),
-    )
+    emit({ type: 'notice', agentId: 'main', level: 'info', text: "tack's tool set changed since this session started; keeping the session's original tool definitions so the cache and thinking stay valid." })
   }
 
   const agent = new Agent({
@@ -308,6 +322,11 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
     },
     on(listener) {
       listeners.add(listener)
+      if (early) {
+        const held = early
+        early = null
+        for (const ev of held) listener(ev)
+      }
       return () => listeners.delete(listener)
     },
     async send(text, images) {
@@ -362,6 +381,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
     async close() {
       agent.interrupt()
       await procs.shutdown().catch(() => {})
+      await terms?.shutdown().catch(() => {})
       await mcp?.close().catch(() => {})
     },
   }

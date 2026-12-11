@@ -335,4 +335,18 @@ describe('agent loop', () => {
     assert.equal(nudge.role, 'user')
     assert.match(nudge.content, /unfinished todo/)
   })
+
+  test('reminders on a dropped turn are delivered on the next one', async () => {
+    const { agent, client } = setup({ script: [msg([text('never')]), msg([text('ok')])] })
+    client.delayAt.set(0, 2000)
+    agent.remind('the user restored the workspace')
+    const run = agent.runTurn('first')
+    setTimeout(() => agent.interrupt(), 30)
+    await run
+    await agent.runTurn('second')
+    const sent = client.requests[1].messages
+    const last = sent.at(-1) as { role: string; clear_at?: string; content: string }
+    assert.equal(last.role, 'system')
+    assert.match(last.content, /restored the workspace/)
+  })
 })

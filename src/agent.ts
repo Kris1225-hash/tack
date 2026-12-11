@@ -412,11 +412,16 @@ export class Agent {
   }
 
   #dropPending(): void {
+    const carry: string[] = []
     for (const m of this.#pending.splice(0)) {
       const turnScoped = m.role === 'system' && (m as { clear_at?: string }).clear_at === 'next_user_message'
       const reminderText = m.role === 'user' && Array.isArray(m.content) && m.content.length === 1 && m.content[0].type === 'text' && m.content[0].text.startsWith('<system-reminder>')
-      if (!turnScoped && !reminderText) this.transcript.append(m)
+      if (turnScoped) carry.push(String(m.content))
+      else if (reminderText) carry.push((m.content as Array<{ text: string }>)[0].text.replace(/^<system-reminder>\n|\n<\/system-reminder>$/g, ''))
+      else this.transcript.append(m)
     }
+    // the model never saw these (no reply came back), so they're still news next turn
+    if (carry.length) this.#reminders.unshift(...carry)
   }
 
   // ---------------------------------------------------------------- tools
@@ -512,9 +517,10 @@ export class Agent {
     } catch (err) {
       return { block, spec, input, early: { isError: true, content: `${spec.name}: ${(err as Error).message}` } }
     }
-    const verdict = this.#d.policy.decide(spec.name, input, cls, this.#d.config.permissionMode)
+    const mode = this.#d.config.permissionMode
+    const decision = this.#d.policy.evaluate?.(spec.name, input, cls, mode) ?? { verdict: this.#d.policy.decide(spec.name, input, cls, mode), reason: '' }
+    const verdict = decision.verdict
     if (verdict === 'deny') {
-      const mode = this.#d.config.permissionMode
       return {
         block,
         spec,
@@ -526,7 +532,7 @@ export class Agent {
           content:
             mode === 'plan'
               ? `blocked: tack is in plan mode (read-only). ${cls.reason ?? ''} describe the change instead, or ask the user to leave plan mode.`
-              : `blocked by the permission rules: ${cls.reason ?? spec.name}. don't work around this; tell the user what you needed.`,
+              : `blocked: ${decision.reason || cls.reason || spec.name}. nobody can approve this from here; don't work around it. tell the user what you needed and why.`,
         },
       }
     }
@@ -563,7 +569,7 @@ export class Agent {
 
   #summary(p: Prepared): string {
     try {
-      return p.spec?.summarize?.(p.input as never) ?? p.block.name
+      return p.spec?.summarize?.(p.input as never, this.#ctx(p.block.id)) ?? p.block.name
     } catch {
       return p.block.name
     }
@@ -637,6 +643,7 @@ export class Agent {
       inputTokens: this.totals.inputTokens - before.inputTokens,
       outputTokens: this.totals.outputTokens - before.outputTokens,
       cacheReadTokens: this.totals.cacheReadTokens - before.cacheReadTokens,
+      cacheWriteTokens: this.totals.cacheWriteTokens - before.cacheWriteTokens,
       ms: Date.now() - started,
       checkpoint: startCheckpoint,
     }

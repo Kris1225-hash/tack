@@ -1,0 +1,510 @@
+// `term`: interactive terminals the agent can see and drive. backed by a private tmux
+// server per tack session (its own socket + config, so the user's tmux is never touched).
+// bash is for commands, job is for logs; term is for screens: tuis, repls, debuggers,
+// installers that ask y/n. snapshots are the screen as a text grid, like capture-pane,
+// and the user can attach to watch or take over at any time.
+import { execFile, execFileSync } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { classifyCommand } from '../shellclass.ts'
+import { displayPath, isInside, resolvePath } from './paths.ts'
+import type { Classification, Effect, ToolContext, ToolResult, ToolSpec } from '../types.ts'
+
+const SHELLS = new Set(['bash', 'zsh', 'sh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', 'nu', 'pwsh', 'xonsh'])
+const MAX_SESSIONS = 6
+
+/** model-friendly key names -> tmux key names */
+const KEY_ALIASES: Record<string, string> = {
+  enter: 'Enter', return: 'Enter', esc: 'Escape', escape: 'Escape', tab: 'Tab', 'shift-tab': 'BTab', backtab: 'BTab',
+  space: 'Space', backspace: 'BSpace', bspace: 'BSpace', delete: 'DC', del: 'DC', insert: 'IC',
+  up: 'Up', down: 'Down', left: 'Left', right: 'Right', home: 'Home', end: 'End',
+  pageup: 'PPage', pgup: 'PPage', pagedown: 'NPage', pgdn: 'NPage',
+}
+
+export function tmuxKey(name: string): string | null {
+  const k = name.trim()
+  const lower = k.toLowerCase()
+  if (KEY_ALIASES[lower]) return KEY_ALIASES[lower]
+  if (/^f([1-9]|1[0-2])$/.test(lower)) return lower.toUpperCase()
+  const mod = /^(ctrl|control|c|alt|meta|m|shift|s)[-+](.+)$/i.exec(k)
+  if (mod) {
+    const inner = mod[2].length === 1 ? mod[2].toLowerCase() : tmuxKey(mod[2])
+    if (!inner) return null
+    const prefix = /^(ctrl|control|c)$/i.test(mod[1]) ? 'C-' : /^(alt|meta|m)$/i.test(mod[1]) ? 'M-' : 'S-'
+    return prefix + inner
+  }
+  // already a tmux name (Enter, C-c, M-x, F5, NPage…)
+  if (/^(Enter|Escape|Tab|BTab|Space|BSpace|DC|IC|Up|Down|Left|Right|Home|End|PPage|NPage|F([1-9]|1[0-2])|[CMS]-.+)$/.test(k)) return k
+  if (k.length === 1) return k
+  return null
+}
+
+interface Term {
+  id: string
+  command: string
+  cwd: string
+  cols: number
+  rows: number
+  /** an interactive shell: what's typed + enter is a command, classified like bash */
+  shell: boolean
+  /** effect of starting it; keys to a non-shell app inherit this */
+  effect: Effect
+  /** what's been typed into a shell since the last enter (for classification) */
+  line: string
+  started: number
+  lastScreen: string
+}
+
+export interface Screen {
+  text: string
+  cursorRow: number
+  cursorCol: number
+  dead: boolean
+  exitStatus: number | null
+  title: string
+}
+
+/** strip trailing spaces + blank tail rows; returns the visible rows */
+function tidy(raw: string): string[] {
+  const rows = raw.replace(/\n$/, '').split('\n').map((r) => r.replace(/\s+$/, ''))
+  // remain-on-exit appends a "Pane is dead (status N, …)" line; the header reports it instead
+  while (rows.length && /^Pane is dead \(/.test(rows[rows.length - 1])) rows.pop()
+  return rows
+}
+
+/**
+ * turn capture-pane -e output into plain text where highlighted runs (reverse video,
+ * and background colors when they're the exception rather than the theme) are wrapped
+ * in ⟦ ⟧, because "which item is selected" often lives only in color
+ */
+export function markHighlights(raw: string): string {
+  const lines = raw.replace(/\n$/, '').split('\n')
+  type Run = { text: string; reverse: boolean; bg: boolean }
+  const parsed: Run[][] = []
+  let bgCells = 0
+  let cells = 0
+  for (const line of lines) {
+    const runs: Run[] = []
+    let reverse = false
+    let bg = false
+    let buf = ''
+    const flush = () => {
+      if (buf) runs.push({ text: buf, reverse, bg })
+      buf = ''
+    }
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === '\x1b' && line[i + 1] === '[') {
+        const end = line.indexOf('m', i)
+        if (end < 0) break
+        const codes = line.slice(i + 2, end).split(';').map((c) => (c === '' ? 0 : Number(c)))
+        flush()
+        for (let j = 0; j < codes.length; j++) {
+          const c = codes[j]
+          if (c === 0) {
+            reverse = false
+            bg = false
+          } else if (c === 7) reverse = true
+          else if (c === 27) reverse = false
+          else if ((c >= 40 && c <= 47) || (c >= 100 && c <= 107)) bg = true
+          else if (c === 49) bg = false
+          else if (c === 48) {
+            bg = true
+            j += codes[j + 1] === 5 ? 2 : 4
+          } else if (c === 38) j += codes[j + 1] === 5 ? 2 : 4
+        }
+        i = end
+        continue
+      }
+      if (line[i] === '\x1b') continue
+      buf += line[i]
+    }
+    flush()
+    for (const r of runs) {
+      cells += r.text.length
+      if (r.bg) bgCells += r.text.length
+    }
+    parsed.push(runs)
+  }
+  const bgIsTheme = cells > 0 && bgCells / cells > 0.5
+  return parsed
+    .map((runs) => {
+      // close before trailing whitespace, open after leading whitespace: ⟦item⟧ not ⟦ item ⟧
+      const close = (s: string) => s.replace(/(\s*)$/, '⟧$1')
+      let out = ''
+      let open = false
+      for (const r of runs) {
+        const marked = (r.reverse || (r.bg && !bgIsTheme)) && r.text.trim() !== ''
+        if (marked && !open) {
+          const lead = /^\s*/.exec(r.text)![0]
+          out += lead + '⟦' + r.text.slice(lead.length)
+          open = true
+          continue
+        }
+        if (!marked && open && r.text.trim() !== '') {
+          out = close(out)
+          open = false
+        }
+        out += r.text
+      }
+      if (open) out = close(out)
+      return out
+    })
+    .join('\n')
+}
+
+export class TerminalManager {
+  readonly socket: string
+  readonly #conf: string
+  readonly #root: string
+  readonly #terms = new Map<string, Term>()
+  #next = 1
+  #started = false
+
+  static available(): boolean {
+    try {
+      execFileSync('tmux', ['-V'], { stdio: 'ignore', timeout: 3000 })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  constructor(opts: { root: string; sessionId: string; scratchDir: string }) {
+    this.#root = opts.root
+    this.socket = `tack-${opts.sessionId}`.replace(/[^\w.-]/g, '_')
+    mkdirSync(opts.scratchDir, { recursive: true })
+    this.#conf = join(opts.scratchDir, 'tmux.conf')
+    writeFileSync(
+      this.#conf,
+      [
+        'set -g status off',
+        'set -g remain-on-exit on', // keep the final screen + exit status after the program ends
+        'set -g history-limit 10000',
+        'set -g escape-time 0',
+        'set -g default-terminal tmux-256color',
+        'set -g window-size manual', // an attached client must not resize what the agent sees
+        'set -g mouse off',
+      ].join('\n') + '\n',
+    )
+  }
+
+  attachCommand(id: string): string {
+    return `tmux -L ${this.socket} attach -t ${id}`
+  }
+
+  #tmux(args: string[], timeout = 5000): Promise<string> {
+    return new Promise((resolve, reject) => {
+      execFile('tmux', ['-L', this.socket, '-f', this.#conf, ...args], { timeout, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+        if (err) reject(new Error((stderr || err.message).trim()))
+        else resolve(stdout)
+      })
+    })
+  }
+
+  get(id: string): Term | undefined {
+    return this.#terms.get(id)
+  }
+
+  ids(): string[] {
+    return [...this.#terms.keys()]
+  }
+
+  classifyStart(command: string, cwd: string): { shell: boolean; cls: Classification } {
+    const first = command.trim().split(/\s+/)
+    const prog = basename(first[0] ?? '')
+    const shell = SHELLS.has(prog) && first.slice(1).every((a) => a.startsWith('-') && a !== '-c')
+    if (shell) return { shell, cls: { effect: 'local', reason: `opens an interactive ${prog}; what you type into it is checked like bash` } }
+    const cls = classifyCommand(command, { root: this.#root, cwd })
+    return { shell, cls }
+  }
+
+  async start(command: string, cwd: string, cols: number, rows: number): Promise<Term> {
+    if (this.#terms.size >= MAX_SESSIONS) throw new Error(`${MAX_SESSIONS} terminals are already open (${this.ids().join(', ')}). kill one first.`)
+    const id = `t${this.#next++}`
+    const { shell, cls } = this.classifyStart(command, cwd)
+    await this.#tmux(['new-session', '-d', '-s', id, '-x', String(cols), '-y', String(rows), '-c', cwd, '-e', 'TACK_TERM=1', command])
+    this.#started = true
+    const t: Term = { id, command, cwd, cols, rows, shell, effect: cls.effect, line: '', started: Date.now(), lastScreen: '' }
+    this.#terms.set(id, t)
+    return t
+  }
+
+  async screen(id: string, opts: { scrollback?: number; marks?: boolean } = {}): Promise<Screen> {
+    const args = ['capture-pane', '-p', '-t', id]
+    if (opts.marks !== false) args.push('-e')
+    if (opts.scrollback) args.push('-S', String(-Math.min(opts.scrollback, 5000)))
+    const raw = await this.#tmux(args)
+    const info = (await this.#tmux(['display', '-p', '-t', id, '#{cursor_x}\t#{cursor_y}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_current_command}'])).trim().split('\t')
+    const text = tidy(opts.marks !== false ? markHighlights(raw) : raw).join('\n')
+    return {
+      text,
+      cursorCol: Number(info[0]) + 1,
+      cursorRow: Number(info[1]) + 1,
+      dead: info[2] === '1',
+      exitStatus: info[2] === '1' && info[3] !== '' ? Number(info[3]) : null,
+      title: info[4] ?? '',
+    }
+  }
+
+  async sendText(id: string, text: string): Promise<void> {
+    if (text) await this.#tmux(['send-keys', '-t', id, '-l', text])
+  }
+
+  async sendKeys(id: string, keys: string[]): Promise<void> {
+    if (keys.length) await this.#tmux(['send-keys', '-t', id, ...keys])
+  }
+
+  async kill(id: string): Promise<void> {
+    await this.#tmux(['kill-session', '-t', id]).catch(() => {})
+    this.#terms.delete(id)
+  }
+
+  /** poll until the screen stops changing for quietMs (or maxMs passes) */
+  async settle(id: string, quietMs: number, maxMs: number, signal?: AbortSignal): Promise<Screen> {
+    const deadline = Date.now() + maxMs
+    let last = await this.screen(id)
+    let stableSince = Date.now()
+    while (Date.now() < deadline && !signal?.aborted) {
+      await sleep(Math.min(100, quietMs))
+      const now = await this.screen(id)
+      if (now.text !== last.text || now.cursorRow !== last.cursorRow || now.cursorCol !== last.cursorCol) {
+        last = now
+        stableSince = Date.now()
+      } else if (Date.now() - stableSince >= quietMs || now.dead) {
+        return now
+      }
+    }
+    return last
+  }
+
+  async shutdown(): Promise<void> {
+    this.#terms.clear()
+    if (this.#started) await this.#tmux(['kill-server']).catch(() => {})
+    this.#started = false
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms))
+}
+
+function age(ms: number): string {
+  const s = Math.round(ms / 1000)
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m${s % 60}s` : `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`
+}
+
+export function renderScreen(t: Term, s: Screen, note?: string): string {
+  const state = s.dead ? `exited ${s.exitStatus ?? '?'}` : 'running'
+  const rows = s.text.split('\n')
+  const width = String(Math.max(rows.length, 1)).length
+  const body = rows.length && s.text ? rows.map((r, i) => `${String(i + 1).padStart(width)}│${r}`).join('\n') : '(blank screen)'
+  const blank = t.rows - rows.length
+  const header = `[term ${t.id} · ${t.command.length > 60 ? t.command.slice(0, 57) + '…' : t.command} · ${t.cols}x${t.rows} · ${state} · cursor row ${s.cursorRow} col ${s.cursorCol}${note ? ` · ${note}` : ''}]`
+  return `${header}\n${body}${blank > 0 && s.text ? `\n[rows ${rows.length + 1}-${t.rows} blank]` : ''}`
+}
+
+interface TermInput {
+  action: 'start' | 'send' | 'snapshot' | 'wait' | 'kill' | 'list'
+  id?: string
+  command?: string
+  cwd?: string
+  cols?: number
+  rows?: number
+  text?: string
+  keys?: string[]
+  pattern?: string
+  timeout?: number
+  quiet_ms?: number
+  scrollback?: number
+}
+
+const err = (what: string, next: string): ToolResult => ({ isError: true, content: `Error: ${what}\nNext: ${next}` })
+
+export function termTool(tm: TerminalManager): ToolSpec<TermInput> {
+  const need = (input: TermInput): Term | ToolResult => {
+    if (!input.id) return err(`${input.action} needs an id.`, `pass id (open terminals: ${tm.ids().join(', ') || 'none'}).`)
+    const t = tm.get(input.id)
+    return t ?? err(`no terminal "${input.id}".`, tm.ids().length ? `open terminals: ${tm.ids().join(', ')}.` : 'start one with action "start".')
+  }
+
+  return {
+    name: 'term',
+    description: `Interactive terminals you can see and type into, for anything that draws a screen or waits for input: TUI apps you're building or testing, REPLs, debuggers, installers that prompt, ssh sessions. Each terminal is a real pty (default 120x40) in a private tmux server.
+
+actions:
+- start {command, cwd?, cols?, rows?}: launch and return the first screen.
+- send {id, text?, keys?}: type text literally, then press keys in order (names: enter, esc, tab, shift-tab, backspace, delete, up, down, left, right, home, end, pageup, pagedown, space, f1-f12, ctrl-c, ctrl-d, alt-x, …). Returns the screen once it settles.
+- snapshot {id, scrollback?}: the current screen; scrollback adds that many lines of history above it.
+- wait {id, pattern?, timeout?, quiet_ms?}: block until a regex appears on screen, the screen is quiet for quiet_ms, or the program exits (timeout in seconds, default 30). Use this instead of repeated snapshots.
+- kill {id}, list.
+
+Screens come back as numbered rows; highlighted text (reverse video, background colour) is wrapped in ⟦ ⟧, since selection often lives only in colour. Programs keep running between calls, and the final screen and exit status stay readable after they exit. The user can attach to watch or type, so the screen can change between your calls. What you type into an interactive shell and run with enter is checked like a bash command; prefer bash for plain commands and job for servers and logs.`,
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['start', 'send', 'snapshot', 'wait', 'kill', 'list'] },
+        id: { type: 'string', description: 'terminal id from start, e.g. "t1"' },
+        command: { type: 'string', description: 'start: the command to run (e.g. "npm run tui", "python3", "bash")' },
+        cwd: { type: 'string', description: 'start: directory to run in (workspace-relative or absolute). default: workspace root' },
+        cols: { type: 'integer', minimum: 20, maximum: 300 },
+        rows: { type: 'integer', minimum: 5, maximum: 100 },
+        text: { type: 'string', description: 'send: typed literally (no key names), before keys' },
+        keys: { type: 'array', items: { type: 'string' }, description: 'send: keys to press after text, in order' },
+        pattern: { type: 'string', description: 'wait: regex to look for on screen' },
+        timeout: { type: 'number', minimum: 0.1, maximum: 600, description: 'wait: seconds (default 30)' },
+        quiet_ms: { type: 'integer', minimum: 50, maximum: 60000, description: 'wait/send: how long the screen must stay unchanged to count as settled' },
+        scrollback: { type: 'integer', minimum: 1, maximum: 5000 },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+
+    summarize(i) {
+      if (i.action === 'start') return `term start ${i.command ?? ''}`
+      if (i.action === 'send') {
+        const parts = [i.text ? JSON.stringify(i.text.length > 40 ? i.text.slice(0, 37) + '…' : i.text) : '', ...(i.keys ?? [])].filter(Boolean)
+        return `term ${i.id} ← ${parts.join(' ')}`
+      }
+      if (i.action === 'wait') return `term ${i.id} wait${i.pattern ? ` /${i.pattern}/` : ''}`
+      return `term ${i.action}${i.id ? ` ${i.id}` : ''}`
+    },
+
+    classify(i, ctx): Classification {
+      if (i.action === 'snapshot' || i.action === 'wait' || i.action === 'list') return { effect: 'read' }
+      if (i.action === 'kill') return { effect: 'local', reason: `stops terminal ${i.id}` }
+      if (i.action === 'start') {
+        const cwd = i.cwd ? resolvePath(ctx.root, i.cwd) : ctx.root
+        return tm.classifyStart(i.command ?? '', cwd).cls
+      }
+      // send
+      const t = i.id ? tm.get(i.id) : undefined
+      if (!t) return { effect: 'read' } // run() reports the bad id
+      if (!t.shell) return { effect: t.effect === 'read' ? 'local' : t.effect, reason: `keys to ${t.command}` }
+      const keys = (i.keys ?? []).map((k) => tmuxKey(k) ?? k)
+      const runs = keys.includes('Enter') || keys.includes('C-m') || keys.includes('C-j') || (i.text ?? '').includes('\n')
+      if (!runs) return { effect: 'read', reason: 'typing without running anything' }
+      const line = (t.line + (i.text ?? '')).split('\n').filter((l) => l.trim()).join('\n')
+      if (!line.trim()) return { effect: 'read' }
+      const cls = classifyCommand(line, { root: ctx.root, cwd: t.cwd })
+      return { ...cls, reason: `runs in terminal ${t.id}: ${line.length > 80 ? line.slice(0, 77) + '…' : line}${cls.reason ? ` (${cls.reason})` : ''}` }
+    },
+
+    async run(i, ctx: ToolContext): Promise<ToolResult> {
+      try {
+        switch (i.action) {
+          case 'list': {
+            const ids = tm.ids()
+            if (!ids.length) return { content: 'No terminals open.' }
+            const rows = await Promise.all(
+              ids.map(async (id) => {
+                const t = tm.get(id)!
+                const s = await tm.screen(id, { marks: false }).catch(() => null)
+                const state = !s ? 'gone' : s.dead ? `exited ${s.exitStatus}` : 'running'
+                return `  ${id}  ${state.padEnd(9)} ${age(Date.now() - t.started).padEnd(7)} ${t.cols}x${t.rows}  ${t.command}`
+              }),
+            )
+            return { content: `${ids.length} terminal(s)\n${rows.join('\n')}` }
+          }
+          case 'start': {
+            if (!i.command?.trim()) return err('start needs a command.', 'pass command, e.g. "npm run dev" or "bash".')
+            const cwd = i.cwd ? resolvePath(ctx.root, i.cwd) : ctx.root
+            const t = await tm.start(i.command, cwd, i.cols ?? 120, i.rows ?? 40)
+            const s = await tm.settle(t.id, 400, 4000, ctx.signal)
+            t.lastScreen = s.text
+            ctx.emit({ type: 'notice', agentId: ctx.agentId, level: 'info', text: `terminal ${t.id} started (${i.command}). watch or take over: ${tm.attachCommand(t.id)}  (detach: ctrl-b d)` })
+            const where = isInside(ctx.root, cwd) ? displayPath(ctx.root, cwd) : cwd
+            return { content: renderScreen(t, s, where !== '.' ? `cwd ${where}` : undefined), display: { kind: 'text', text: s.text } }
+          }
+          case 'send': {
+            const t = need(i)
+            if ('content' in t) return t
+            const keys: string[] = []
+            for (const k of i.keys ?? []) {
+              const mapped = tmuxKey(k)
+              if (!mapped) return err(`unknown key "${k}".`, 'use names like enter, esc, tab, up, ctrl-c, alt-x, f5, pageup, or send literal characters with text.')
+              keys.push(mapped)
+            }
+            if (!i.text && !keys.length) return err('send needs text or keys.', 'pass text to type and/or keys to press.')
+            const before = await tm.screen(t.id).catch(() => null)
+            if (before?.dead) return err(`terminal ${t.id} has exited (status ${before.exitStatus}).`, `read its last screen with snapshot, or start a new one.`)
+            await tm.sendText(t.id, i.text ?? '')
+            await tm.sendKeys(t.id, keys)
+            // track the shell's pending line so the next enter is classified with all of it
+            if (t.shell) {
+              t.line += i.text ?? ''
+              if (keys.some((k) => ['Enter', 'C-m', 'C-j', 'C-c', 'C-u'].includes(k)) || (i.text ?? '').includes('\n')) t.line = ''
+            }
+            const s = await tm.settle(t.id, i.quiet_ms ?? 300, 5000, ctx.signal)
+            const changed = s.text !== (before?.text ?? '')
+            t.lastScreen = s.text
+            return { content: renderScreen(t, s, changed ? undefined : 'screen unchanged') }
+          }
+          case 'snapshot': {
+            const t = need(i)
+            if ('content' in t) return t
+            const s = await tm.screen(t.id, { scrollback: i.scrollback })
+            const note = s.text === t.lastScreen ? 'unchanged since your last look' : undefined
+            t.lastScreen = s.text
+            return { content: renderScreen(t, s, note) }
+          }
+          case 'wait': {
+            const t = need(i)
+            if ('content' in t) return t
+            let re: RegExp | null = null
+            if (i.pattern) {
+              try {
+                re = new RegExp(i.pattern, 'm')
+              } catch (e) {
+                return err(`invalid pattern: ${(e as Error).message}`, 'fix the regex (javascript syntax).')
+              }
+            }
+            const timeoutMs = Math.min(600, i.timeout ?? 30) * 1000
+            const quietMs = i.quiet_ms ?? 1000
+            const deadline = Date.now() + timeoutMs
+            const started = Date.now()
+            let last = await tm.screen(t.id)
+            let stableSince = Date.now()
+            let reason = ''
+            for (;;) {
+              if (re && re.test(last.text)) {
+                reason = `matched /${i.pattern}/ after ${((Date.now() - started) / 1000).toFixed(1)}s`
+                break
+              }
+              if (last.dead) {
+                reason = `program exited ${last.exitStatus}`
+                break
+              }
+              if (!re && Date.now() - stableSince >= quietMs) {
+                reason = `screen quiet for ${(quietMs / 1000).toFixed(1)}s`
+                break
+              }
+              if (Date.now() >= deadline) {
+                reason = `timed out after ${(timeoutMs / 1000).toFixed(0)}s${re ? ` without matching /${i.pattern}/` : ''}`
+                break
+              }
+              if (ctx.signal.aborted) {
+                reason = 'interrupted by the user'
+                break
+              }
+              await sleep(150)
+              const now = await tm.screen(t.id)
+              if (now.text !== last.text) stableSince = Date.now()
+              last = now
+            }
+            t.lastScreen = last.text
+            return { content: renderScreen(t, last, reason) }
+          }
+          case 'kill': {
+            const t = need(i)
+            if ('content' in t) return t
+            const s = await tm.screen(t.id, { marks: false }).catch(() => null)
+            await tm.kill(t.id)
+            return { content: `Killed terminal ${t.id} (${t.command})${s?.dead ? `; it had already exited ${s.exitStatus}` : ''}.` }
+          }
+        }
+      } catch (e) {
+        return err(`term ${i.action} failed: ${(e as Error).message}`, 'check the id with list; if tmux itself is broken, fall back to bash/job.')
+      }
+    },
+  }
+}

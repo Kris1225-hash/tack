@@ -1,0 +1,725 @@
+// bash + job (research/03 §5.7, §5.8): one-shot `/bin/bash -c` processes with a tracked
+// cwd per agent, bounded output, and background jobs instead of killed long commands.
+// job events (ready / notify / exit) reach the model through ProcessManager.remind.
+import { closeSync, createReadStream, mkdirSync, openSync, statSync, writeSync } from 'node:fs'
+import { join } from 'node:path'
+import { classifyCommand } from '../shellclass.ts'
+import type { ToolContext, ToolResult, ToolSpec } from '../types.ts'
+import { displayPath, isInside, resolvePath } from './paths.ts'
+import { Capture, fmtAgo, fmtDuration, LineSplitter } from './shell-output.ts'
+import { captureLoginEnv, groupAlive, killGroup, shellEnv, spawnBash, terminateGroup, waitGroupGone } from './shell-proc.ts'
+import type { Proc } from './shell-proc.ts'
+
+const DEFAULT_TIMEOUT_S = 120
+const MAX_LIVE_JOBS = 8
+const TAIL_KEEP = 40
+
+export interface BashInput {
+  command: string
+  description?: string
+  cwd?: string
+  timeout?: number
+  background?: boolean
+  ready_pattern?: string
+  notify_pattern?: string
+}
+
+export interface JobInput {
+  action: 'list' | 'output' | 'send' | 'kill' | 'wait'
+  id?: number
+  input?: string
+  since_start?: boolean
+  timeout?: number
+  pattern?: string
+}
+
+interface Job {
+  id: number
+  /** the agent that started it; its events go to that agent */
+  owner: string
+  command: string
+  cwd: string
+  proc: Proc
+  startedAt: number
+  endedAt?: number
+  exit?: { code: number | null; signal: NodeJS.Signals | null }
+  state: 'running' | 'exited' | 'killed'
+  /** why it ended early, if tack ended it */
+  stoppedBy?: 'user' | 'shutdown'
+  logPath: string
+  fd: number | null
+  /** bytes written to the log */
+  bytes: number
+  /** log offset the model has seen up to */
+  lastLook: number
+  lastLookAt: number
+  tail: string[]
+  stdin: boolean
+  ready?: RegExp
+  readyDone: boolean
+  notify?: { re: RegExp; pending: string[]; timer: NodeJS.Timeout | null; lastFlush: number; batches: number; muted: boolean }
+  lineListeners: Set<(line: string) => void>
+  exitWaiters: Set<() => void>
+  /** the model already learned about the exit (from wait/output), so no exit reminder */
+  exitSeen: boolean
+  done: Promise<void>
+}
+
+export class ProcessManager {
+  readonly root: string
+  readonly scratchDir: string
+  readonly remind: (text: string, agentId: string) => void
+  /** tunables (tests shorten these) */
+  notifyIntervalMs = 15_000
+  notifyMaxBatches = 20
+  sendSettleMs = 1500
+  killGraceMs = 5000
+
+  #cwds = new Map<string, string>()
+  #envOverride: Record<string, string> | undefined
+  #env: Promise<Record<string, string>> | null = null
+  #jobs = new Map<number, Job>()
+  #nextJob = 1
+  #spillSeq = 0
+  #foreground = new Set<number>()
+  #strays = new Set<number>()
+  #shutdown: Promise<void> | null = null
+
+  constructor(opts: { root: string; scratchDir: string; remind: (text: string, agentId: string) => void; env?: Record<string, string> }) {
+    this.root = opts.root
+    this.scratchDir = opts.scratchDir
+    this.remind = opts.remind
+    this.#envOverride = opts.env
+  }
+
+  // ---------------------------------------------------------------- state
+
+  /** the directory an agent's next command starts in (falls back to root if it vanished) */
+  cwdFor(agentId: string): string {
+    const c = this.#cwds.get(agentId)
+    if (!c) return this.root
+    try {
+      if (statSync(c).isDirectory()) return c
+    } catch {
+      /* deleted */
+    }
+    this.#cwds.delete(agentId)
+    return this.root
+  }
+
+  /** the session environment snapshot (login shell, once) plus tack's fixed overrides */
+  env(): Promise<Record<string, string>> {
+    this.#env ??= (this.#envOverride ? Promise.resolve(this.#envOverride) : captureLoginEnv(this.root)).then(shellEnv)
+    return this.#env
+  }
+
+  get closed(): boolean {
+    return this.#shutdown !== null
+  }
+
+  /** kill every job's process group (and anything foreground commands left behind). idempotent */
+  shutdown(): Promise<void> {
+    this.#shutdown ??= (async () => {
+      const groups = new Set<number>([...this.#foreground, ...this.#strays])
+      for (const j of this.#jobs.values()) {
+        if (j.state === 'running') j.stoppedBy = 'shutdown'
+        groups.add(j.proc.pid)
+        if (j.notify?.timer) clearTimeout(j.notify.timer)
+      }
+      for (const pid of groups) killGroup(pid, 'SIGTERM')
+      await Promise.all([...groups].map(async (pid) => {
+        if (!(await waitGroupGone(pid, 2000))) {
+          killGroup(pid, 'SIGKILL')
+          await waitGroupGone(pid, 1000)
+        }
+      }))
+      await Promise.all([...this.#jobs.values()].map((j) => Promise.race([j.done, new Promise((r) => setTimeout(r, 500))])))
+    })()
+    return this.#shutdown
+  }
+
+  // ---------------------------------------------------------------- bash
+
+  async bash(input: BashInput, ctx: ToolContext): Promise<ToolResult> {
+    const meta = { command: input.command, exitCode: null as number | null }
+    if (this.closed) return err('the shell is shut down (tack is exiting).', 'nothing to do; this session is ending.', meta)
+    let ready: RegExp | undefined
+    let notify: RegExp | undefined
+    try {
+      if (input.ready_pattern) ready = new RegExp(input.ready_pattern)
+    } catch (e) {
+      return err(`ready_pattern is not a valid regex: ${(e as Error).message}`, 'fix the pattern (a JavaScript regex without slashes) and call again.', meta)
+    }
+    try {
+      if (input.notify_pattern) notify = new RegExp(input.notify_pattern)
+    } catch (e) {
+      return err(`notify_pattern is not a valid regex: ${(e as Error).message}`, 'fix the pattern (a JavaScript regex without slashes) and call again.', meta)
+    }
+    const startDir = input.cwd ? resolvePath(this.root, input.cwd) : this.cwdFor(ctx.agentId)
+    try {
+      if (!statSync(startDir).isDirectory()) return err(`cwd ${displayPath(this.root, startDir)} is not a directory.`, 'pass a directory (workspace-relative or absolute), or leave cwd out.', meta)
+    } catch {
+      return err(`cwd ${displayPath(this.root, startDir)} doesn't exist.`, 'create it first or pass an existing directory (relative paths resolve against the workspace root).', meta)
+    }
+    const env = await this.env()
+    if (ctx.signal.aborted) return { content: '[interrupted by the user before it started]', meta }
+    if (input.background) return this.#startBackground(input, ctx, startDir, env, ready, notify)
+    return this.#runForeground(input, ctx, startDir, env, ready, notify)
+  }
+
+  async #runForeground(input: BashInput, ctx: ToolContext, startDir: string, env: Record<string, string>, ready?: RegExp, notify?: RegExp): Promise<ToolResult> {
+    const meta = { command: input.command, exitCode: null as number | null }
+    const t0 = Date.now()
+    const cap = new Capture({ spill: { kind: 'write', path: () => join(ctx.scratchDir, `bash-${++this.#spillSeq}.log`) }, display: (p) => displayPath(this.root, p) })
+    let proc: Proc
+    try {
+      proc = await spawnBash(input.command, { cwd: startDir, env, mode: 'fg', onLines: (lines) => cap.push(lines) })
+    } catch (e) {
+      return err(`could not start bash: ${(e as Error).message}`, 'check that /bin/bash exists and the cwd is readable, then retry.', meta)
+    }
+    this.#foreground.add(proc.pid)
+    const timeoutMs = (input.timeout ?? DEFAULT_TIMEOUT_S) * 1000
+
+    type Outcome = 'done' | 'timeout' | 'abort'
+    let onAbort: () => void = () => {}
+    let timer: NodeJS.Timeout | undefined
+    const outcome = await Promise.race<Outcome>([
+      proc.drained.then(() => 'done' as const),
+      new Promise<Outcome>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), timeoutMs)
+      }),
+      new Promise<Outcome>((resolve) => {
+        onAbort = () => resolve('abort')
+        if (ctx.signal.aborted) resolve('abort')
+        else ctx.signal.addEventListener('abort', onAbort, { once: true })
+      }),
+    ])
+    clearTimeout(timer)
+    ctx.signal.removeEventListener('abort', onAbort)
+
+    if (outcome === 'abort') {
+      await terminateGroup(proc.pid, 500)
+      await Promise.race([proc.drained, new Promise((r) => setTimeout(r, 300))])
+      this.#foreground.delete(proc.pid)
+      proc.splitter.onLines = () => {}
+      const body = cap.finish()
+      return { content: `${body ? body + '\n' : ''}[interrupted by the user after ${fmtDuration(Date.now() - t0)}]`, meta }
+    }
+
+    if (outcome === 'timeout') {
+      const job = this.#adopt(proc, input.command, startDir, cap, ctx, ready, notify)
+      this.#foreground.delete(proc.pid)
+      const last = cap.lastLines(20)
+      const partial = proc.splitter.partial
+      if (partial) last.push(partial)
+      const so = last.length ? `Output so far (last ${Math.min(20, last.length)} lines):\n${last.slice(-20).join('\n')}` : 'No output so far.'
+      return {
+        content: `Still running after ${fmtDuration(timeoutMs)} — moved to background as job ${job.id} (pid ${proc.pid}). ${so}\nYou'll be told when it exits; \`job\` lets you check, wait for, or kill it.`,
+        meta,
+      }
+    }
+
+    // finished
+    const { code, signal } = await proc.exited
+    const { lingering } = await proc.drained
+    this.#foreground.delete(proc.pid)
+    if (lingering) this.#strays.add(proc.pid)
+    proc.splitter.onLines = () => {}
+    meta.exitCode = code
+    const ms = Date.now() - t0
+    const trailer: string[] = [code !== null ? `exit ${code}` : `killed by ${signal}`, fmtDuration(ms)]
+
+    // cwd carry-over: only a successful command that ends inside the workspace moves it
+    const final = proc.finalPwd()
+    let cwdNote = startDir !== this.root ? `cwd ${displayPath(this.root, startDir)}` : ''
+    if (final && final !== startDir) {
+      if (code === 0 && isInside(this.root, final)) {
+        this.#cwds.set(ctx.agentId, final)
+        cwdNote = `cwd is now ${displayPath(this.root, final)}`
+      } else if (code === 0) {
+        cwdNote = `${cwdNote ? cwdNote + ' · ' : ''}cd to ${displayPath(this.root, final)} not kept (outside the workspace)`
+      }
+    }
+    if (cwdNote) trailer.push(cwdNote)
+    if (lingering) trailer.push(`left background processes running (pgid ${proc.pid}; stopped when tack exits)`)
+    const body = cap.finish()
+    if (!body) return { content: `[no output · ${trailer.join(' · ')}]`, meta }
+    return { content: `${body}\n[${trailer.join(' · ')}]`, meta }
+  }
+
+  async #startBackground(input: BashInput, ctx: ToolContext, startDir: string, env: Record<string, string>, ready?: RegExp, notify?: RegExp): Promise<ToolResult> {
+    const meta = { command: input.command, exitCode: null as number | null }
+    const dup = [...this.#jobs.values()].find((j) => j.state === 'running' && j.command === input.command && j.cwd === startDir)
+    if (dup) {
+      return {
+        content: `Job ${dup.id} is already running this exact command (started ${fmtAgo(Date.now() - dup.startedAt)}, pid ${dup.proc.pid}). Not starting a second copy. \`job output ${dup.id}\` shows what it printed; kill it first if you want a fresh start.`,
+        meta,
+      }
+    }
+    const live = [...this.#jobs.values()].filter((j) => j.state === 'running')
+    if (live.length >= MAX_LIVE_JOBS) {
+      return err(`${live.length} jobs are already running (${live.map((j) => j.id).join(', ')}); the limit is ${MAX_LIVE_JOBS}.`, 'kill one you no longer need with `job kill`, then start this again.', meta)
+    }
+    const id = this.#nextJob++
+    const logPath = join(ctx.scratchDir, 'jobs', `${id}.log`)
+    let fd: number
+    try {
+      mkdirSync(join(ctx.scratchDir, 'jobs'), { recursive: true })
+      fd = openSync(logPath, 'a')
+    } catch (e) {
+      this.#nextJob--
+      return err(`could not create the job log: ${(e as Error).message}`, 'check that the session scratch directory is writable.', meta)
+    }
+    let job: Job | null = null
+    const early: string[][] = []
+    let proc: Proc
+    try {
+      proc = await spawnBash(input.command, { cwd: startDir, env, mode: 'bg', onLines: (lines) => (job ? this.#onLines(job, lines) : early.push(lines)) })
+    } catch (e) {
+      closeSync(fd)
+      this.#nextJob--
+      return err(`could not start bash: ${(e as Error).message}`, 'check that /bin/bash exists and the cwd is readable, then retry.', meta)
+    }
+    job = this.#makeJob(id, proc, input.command, startDir, logPath, fd, 0, true, ready, notify)
+    job.owner = ctx.agentId
+    for (const lines of early) this.#onLines(job, lines)
+    const told = ready ? `You'll be told when output matches ready_pattern and when it exits` : `You'll be told when it exits`
+    return {
+      content: `Started job ${id} (pid ${proc.pid}): ${oneLine(input.command, 100)}\nOutput goes to ${displayPath(this.root, logPath)}. ${told}; \`job\` lets you check, wait for, send input to, or kill it.`,
+      meta,
+    }
+  }
+
+  /** a foreground command outlived its timeout: keep it running as a job */
+  #adopt(proc: Proc, command: string, cwd: string, cap: Capture, ctx: ToolContext, ready?: RegExp, notify?: RegExp): Job {
+    const id = this.#nextJob++
+    const logPath = join(ctx.scratchDir, 'jobs', `${id}.log`)
+    let fd: number | null = null
+    let bytes = 0
+    try {
+      bytes = cap.moveTo(logPath)
+      fd = openSync(logPath, 'a')
+    } catch {
+      /* output from here on is only kept in memory (tail) */
+    }
+    const tail = cap.lastLines(TAIL_KEEP)
+    const job = this.#makeJob(id, proc, command, cwd, logPath, fd, bytes, false, ready, notify)
+    job.owner = ctx.agentId
+    job.tail = tail
+    // the "output so far" the model is about to see already shows a ready line
+    if (ready && tail.some((l) => ready.test(l))) job.readyDone = true
+    proc.splitter.onLines = (lines) => this.#onLines(job, lines)
+    return job
+  }
+
+  #makeJob(id: number, proc: Proc, command: string, cwd: string, logPath: string, fd: number | null, bytes: number, stdin: boolean, ready?: RegExp, notify?: RegExp): Job {
+    const job: Job = {
+      id,
+      owner: 'main',
+      command,
+      cwd,
+      proc,
+      startedAt: proc.startedAt,
+      state: 'running',
+      logPath,
+      fd,
+      bytes,
+      lastLook: bytes,
+      lastLookAt: Date.now(),
+      tail: [],
+      stdin,
+      ready,
+      readyDone: false,
+      notify: notify ? { re: notify, pending: [], timer: null, lastFlush: 0, batches: 0, muted: false } : undefined,
+      lineListeners: new Set(),
+      exitWaiters: new Set(),
+      exitSeen: false,
+      done: Promise.resolve(),
+    }
+    job.done = (async () => {
+      const exit = await proc.exited
+      await proc.drained
+      this.#finishJob(job, exit)
+    })()
+    this.#jobs.set(id, job)
+    return job
+  }
+
+  #onLines(job: Job, lines: string[]): void {
+    if (!lines.length) return
+    if (job.fd !== null) {
+      const text = lines.join('\n') + '\n'
+      try {
+        writeSync(job.fd, text)
+        job.bytes += Buffer.byteLength(text)
+      } catch {
+        /* disk full etc: the in-memory tail still works */
+      }
+    }
+    for (const line of lines) {
+      job.tail.push(line)
+      if (job.tail.length > TAIL_KEEP) job.tail.shift()
+      if (job.ready && !job.readyDone && job.ready.test(line)) {
+        job.readyDone = true
+        const ctxLines = job.tail.slice(-6).map((l) => clip(l, 300)).join('\n')
+        if (job.state === 'running' && !job.stoppedBy) {
+          this.remind(`job ${job.id} (${oneLine(job.command, 60)}) is ready: ready_pattern /${job.ready.source}/ matched after ${fmtDuration(Date.now() - job.startedAt)}:\n${ctxLines}`, job.owner)
+        }
+      }
+      if (job.notify && !job.notify.muted && job.notify.re.test(line)) this.#queueNotify(job, line)
+      for (const l of job.lineListeners) l(line)
+    }
+  }
+
+  #queueNotify(job: Job, line: string): void {
+    const n = job.notify!
+    n.pending.push(clip(line, 300))
+    if (n.timer) return
+    const wait = Math.max(Math.min(500, this.notifyIntervalMs), n.lastFlush + this.notifyIntervalMs - Date.now())
+    n.timer = setTimeout(() => this.#flushNotify(job), wait)
+    n.timer.unref?.()
+  }
+
+  #flushNotify(job: Job): void {
+    const n = job.notify!
+    n.timer = null
+    if (!n.pending.length || job.stoppedBy) return
+    const lines = n.pending.splice(0)
+    n.lastFlush = Date.now()
+    n.batches++
+    const shown = lines.slice(0, 20)
+    let text = `job ${job.id} (${oneLine(job.command, 60)}): ${lines.length} new line${lines.length === 1 ? '' : 's'} matched notify_pattern /${n.re.source}/:\n${shown.join('\n')}`
+    if (lines.length > shown.length) text += `\n[… ${lines.length - shown.length} more; \`job output ${job.id}\` has them]`
+    if (n.batches >= this.notifyMaxBatches) {
+      n.muted = true
+      text += `\n[notify_pattern muted after ${n.batches} batches; use \`job output ${job.id}\` or \`job wait\` to check on it]`
+    }
+    this.remind(text, job.owner)
+  }
+
+  #finishJob(job: Job, exit: { code: number | null; signal: NodeJS.Signals | null }): void {
+    job.exit = exit
+    job.endedAt = Date.now()
+    job.state = job.stoppedBy ? 'killed' : 'exited'
+    if (job.notify?.timer) {
+      clearTimeout(job.notify.timer)
+      job.notify.timer = null
+      if (!job.stoppedBy) this.#flushNotify(job)
+    }
+    if (job.fd !== null) {
+      try {
+        closeSync(job.fd)
+      } catch {
+        /* ignore */
+      }
+      job.fd = null
+    }
+    if (job.exitWaiters.size) job.exitSeen = true
+    for (const w of [...job.exitWaiters]) w()
+    if (!job.stoppedBy && !job.exitSeen) {
+      job.exitSeen = true
+      const tail = job.tail.map((l) => clip(l, 500))
+      const body = tail.length ? tail.join('\n') : '[no output]'
+      const more = job.bytes > 0 && job.tail.length >= TAIL_KEEP ? `\n[full log: ${displayPath(this.root, job.logPath)}]` : ''
+      this.remind(`job ${job.id} (${oneLine(job.command, 60)}) finished:\n${body}${more}\n[${exitLabel(job)} · job ${job.id} · ran ${fmtDuration(job.endedAt - job.startedAt)}]`, job.owner)
+    }
+  }
+
+  // ---------------------------------------------------------------- job
+
+  async job(input: JobInput, ctx: ToolContext): Promise<ToolResult> {
+    if (input.action === 'list') return { content: this.#list() }
+    if (input.id === undefined) {
+      return err(`job ${input.action} needs an id.`, `call job with action "list" to see the ids, then pass id.`)
+    }
+    const job = this.#jobs.get(input.id)
+    if (!job) {
+      const ids = [...this.#jobs.keys()]
+      return err(`no job ${input.id}.${ids.length ? ` Current jobs: ${ids.join(', ')}.` : ' There are no jobs yet.'}`, ids.length ? 'job list.' : 'start one with bash (background: true).')
+    }
+    switch (input.action) {
+      case 'output':
+        return this.#output(job, !!input.since_start)
+      case 'kill':
+        return this.#kill(job)
+      case 'send':
+        return this.#send(job, input.input, ctx)
+      case 'wait':
+        return this.#wait(job, input.timeout ?? 60, input.pattern, ctx)
+    }
+    return err(`unknown job action "${input.action}".`, 'use list, output, send, kill or wait.')
+  }
+
+  #list(): string {
+    const jobs = [...this.#jobs.values()]
+    if (!jobs.length) return 'No jobs. Start one with bash (background: true), or let a slow command run past its timeout.'
+    const now = Date.now()
+    const rows = jobs.map((j) => {
+      const status = j.state === 'running' ? `running  ${fmtDuration(now - j.startedAt)}` : `${exitShort(j)} ${fmtAgo(now - (j.endedAt ?? now))}`
+      const last = [...j.tail].reverse().find((l) => l.trim()) ?? ''
+      return `  job ${j.id}  ${status.padEnd(18)} ${oneLine(j.command, 40).padEnd(40)}${last ? `  last: ${clip(last.trim(), 80)}` : ''}`
+    })
+    const running = jobs.filter((j) => j.state === 'running').length
+    return `${jobs.length} job${jobs.length === 1 ? '' : 's'} (${running} running)\n${rows.join('\n')}`
+  }
+
+  /** everything the job printed since the model last looked (or since start), rendered like bash */
+  async #readNew(job: Job, sinceStart: boolean): Promise<{ body: string; lines: number }> {
+    const from = sinceStart ? 0 : job.lastLook
+    const to = job.bytes
+    const cap = new Capture({ spill: { kind: 'existing', path: job.logPath }, display: (p) => displayPath(this.root, p) })
+    if (to > from) {
+      await new Promise<void>((resolve) => {
+        const split = new LineSplitter((lines) => cap.push(lines))
+        const rs = createReadStream(job.logPath, { start: from, end: to - 1 })
+        rs.on('data', (b) => split.write(b as Buffer))
+        rs.on('end', () => {
+          split.end()
+          resolve()
+        })
+        rs.on('error', () => {
+          // log unreadable: fall back to the in-memory tail
+          cap.push(job.tail)
+          resolve()
+        })
+      })
+    }
+    const partial = job.state === 'running' ? job.proc.splitter.partial : ''
+    if (partial) cap.push([partial])
+    job.lastLook = to
+    job.lastLookAt = Date.now()
+    return { body: cap.finish(), lines: cap.lines }
+  }
+
+  async #output(job: Job, sinceStart: boolean): Promise<ToolResult> {
+    const since = job.lastLookAt
+    const { body, lines } = await this.#readNew(job, sinceStart)
+    if (job.state !== 'running') job.exitSeen = true
+    const scope = sinceStart ? 'output since it started' : 'new output since last look'
+    if (!body) return { content: `job ${job.id} (${this.#status(job)}) · no ${sinceStart ? 'output yet' : `new output since last look (${fmtAgo(Date.now() - since)})`}${this.#footer(job)}` }
+    return { content: `job ${job.id} (${this.#status(job)}) · ${scope}: ${lines} line${lines === 1 ? '' : 's'}\n${body}${this.#footer(job)}` }
+  }
+
+  async #kill(job: Job): Promise<ToolResult> {
+    if (job.state !== 'running' && groupAlive(job.proc.pid)) {
+      const how = await terminateGroup(job.proc.pid, this.killGraceMs)
+      return { content: `Job ${job.id} had already exited (${exitLabel(job)}), but processes it started were still running; stopped them (${how === 'kill' ? 'SIGKILL' : 'SIGTERM'}).` }
+    }
+    if (job.state !== 'running') {
+      job.exitSeen = true
+      return { content: `Job ${job.id} already ${job.state === 'killed' ? 'stopped' : 'exited'} (${exitLabel(job)}, ${fmtAgo(Date.now() - (job.endedAt ?? Date.now()))}). Nothing to kill.` }
+    }
+    job.stoppedBy = 'user'
+    const t0 = Date.now()
+    const how = await terminateGroup(job.proc.pid, this.killGraceMs)
+    await Promise.race([job.done, new Promise((r) => setTimeout(r, 1000))])
+    const took = fmtDuration(Date.now() - t0)
+    if (how === 'kill') return { content: `Job ${job.id} did not exit within ${fmtDuration(this.killGraceMs)} of SIGTERM; sent SIGKILL. It's gone.` }
+    if (how === 'gone') return { content: `Job ${job.id} had already exited.` }
+    return { content: `Killed job ${job.id} (SIGTERM; exited after ${took}).` }
+  }
+
+  async #send(job: Job, text: string | undefined, ctx: ToolContext): Promise<ToolResult> {
+    if (text === undefined) return err('job send needs input (the text to write to its stdin).', `pass input, e.g. "yes\\n" — no newline is added for you.`)
+    if (job.state !== 'running') return err(`job ${job.id} has already ${job.state === 'killed' ? 'been stopped' : 'exited'} (${exitLabel(job)}).`, `start it again with bash (background: true) if you still need it.`)
+    if (!job.stdin || !job.proc.child.stdin || job.proc.child.stdin.destroyed) {
+      return err(`job ${job.id} can't take input: it started as a foreground command (stdin closed) and only moved to the background when it timed out.`, 'restart it with bash background: true to get a stdin you can write to.')
+    }
+    job.proc.child.stdin.write(text)
+    await sleep(this.sendSettleMs, ctx.signal)
+    const { body } = await this.#readNew(job, false)
+    const chars = [...text].length
+    return { content: `Sent ${chars} char${chars === 1 ? '' : 's'} to job ${job.id}.\n${body || `[no output within ${fmtDuration(this.sendSettleMs)}]`}${this.#footer(job)}` }
+  }
+
+  async #wait(job: Job, timeoutS: number, pattern: string | undefined, ctx: ToolContext): Promise<ToolResult> {
+    let re: RegExp | undefined
+    try {
+      if (pattern) re = new RegExp(pattern)
+    } catch (e) {
+      return err(`pattern is not a valid regex: ${(e as Error).message}`, 'fix the pattern (a JavaScript regex without slashes) and call again.')
+    }
+    const t0 = Date.now()
+    let why = 'exit' as 'exit' | 'match' | 'timeout' | 'abort'
+    let matched = ''
+    if (job.state === 'running') {
+      await new Promise<void>((resolve) => {
+        const cleanup = () => {
+          clearTimeout(timer)
+          job.exitWaiters.delete(onExit)
+          if (onLine) job.lineListeners.delete(onLine)
+          ctx.signal.removeEventListener('abort', onAbort)
+          resolve()
+        }
+        const onExit = () => {
+          why = 'exit'
+          cleanup()
+        }
+        const onAbort = () => {
+          why = 'abort'
+          cleanup()
+        }
+        const timer = setTimeout(() => {
+          why = 'timeout'
+          cleanup()
+        }, timeoutS * 1000)
+        const onLine = re
+          ? (line: string) => {
+              if (re!.test(line)) {
+                why = 'match'
+                matched = line
+                cleanup()
+              }
+            }
+          : undefined
+        job.exitWaiters.add(onExit)
+        if (onLine) job.lineListeners.add(onLine)
+        if (ctx.signal.aborted) onAbort()
+        else ctx.signal.addEventListener('abort', onAbort, { once: true })
+      })
+    }
+    // let the log catch up with whatever arrived alongside the event
+    if (why === 'exit') await Promise.race([job.done, new Promise((r) => setTimeout(r, 500))])
+    const waited = fmtDuration(Date.now() - t0)
+    const { body } = await this.#readNew(job, false)
+    const out = body || '[no new output]'
+    switch (why) {
+      case 'abort':
+        return { content: `${out}\n[interrupted by the user after ${waited} of waiting; job ${job.id} is still running]` }
+      case 'timeout':
+        return { content: `job ${job.id} is still running after waiting ${waited} (${this.#status(job)} total).\n${out}${this.#footer(job)}` }
+      case 'match':
+        return { content: `job ${job.id}: /${re!.source}/ matched after ${waited} of waiting: ${clip(matched, 200)}\n${out}${this.#footer(job)}` }
+      default:
+        job.exitSeen = true
+        return { content: `job ${job.id} has finished.\n${out}${this.#footer(job)}` }
+    }
+  }
+
+  #status(job: Job): string {
+    if (job.state === 'running') return `running ${fmtDuration(Date.now() - job.startedAt)}`
+    return `${exitShort(job)} · ran ${fmtDuration((job.endedAt ?? Date.now()) - job.startedAt)}`
+  }
+
+  #footer(job: Job): string {
+    if (job.state === 'running') return ''
+    return `\n[${exitLabel(job)} · job ${job.id} · ran ${fmtDuration((job.endedAt ?? Date.now()) - job.startedAt)}]`
+  }
+}
+
+// ---------------------------------------------------------------- tools
+
+export function shellTools(pm: ProcessManager): ToolSpec[] {
+  const bash: ToolSpec<BashInput> = {
+    name: 'bash',
+    description: [
+      'Run a bash command and get its combined stdout/stderr and exit code.',
+      'Each call is a fresh `/bin/bash -c` process. A `cd` carries over to your later calls only if the command exits 0 and ends inside the workspace; environment variables and shell functions never carry over, so set them in the same command. A relative `cwd` resolves against the workspace root.',
+      'stdin is closed, so anything that prompts fails fast: pass --yes / non-interactive flags.',
+      'Output comes back cleaned (no colors, progress redraws collapsed, repeated lines folded) and capped at the first and last 16 KB; when the middle is cut, the marker names a file with the full output that you can read or grep instead of re-running. A trailer like `[exit 1 · 2.3s]` ends every result; a non-zero exit is reported there, not as a tool error.',
+      'A command still running at `timeout` (default 120s, max 600) is not killed: it becomes a background job and you are told when it exits. Use `background: true` up front for servers, watchers and long builds; `ready_pattern` tells you when a matching line appears, `notify_pattern` forwards matching lines (rate-limited). Check on or stop jobs with the `job` tool.',
+      'For looking at files prefer the dedicated read/search tools; they are faster and run in parallel.',
+    ].join('\n'),
+    input_schema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', minLength: 1, description: 'The command to run in bash.' },
+        description: { type: 'string', description: '5-10 words saying what this does, shown to the user.' },
+        cwd: { type: 'string', description: "Directory to run in (workspace-relative or absolute). Default: your current directory (the workspace root unless an earlier cd moved it). Doesn't change the current directory by itself." },
+        timeout: { type: 'integer', minimum: 1, maximum: 600, description: 'Seconds before the command is moved to the background (not killed). Default 120.' },
+        background: { type: 'boolean', description: 'Start as a background job and return at once (servers, watchers, long builds). Its stdin stays open for `job send`.' },
+        ready_pattern: { type: 'string', description: 'Regex; you are told once when a line of output matches (e.g. "listening on|ready in"). For background jobs, or commands that time out into one.' },
+        notify_pattern: { type: 'string', description: 'Regex; matching output lines are forwarded to you as they appear, batched at most every 15s. Include failure signatures, not just success.' },
+      },
+      required: ['command'],
+      additionalProperties: false,
+    },
+    classify(input, ctx) {
+      const cwd = input.cwd ? resolvePath(ctx.root, input.cwd) : pm.cwdFor(ctx.agentId)
+      return classifyCommand(input.command, { root: ctx.root, cwd })
+    },
+    run: (input, ctx) => pm.bash(input, ctx),
+    summarize(input) {
+      const cmd = oneLine(input.command, 100)
+      return input.background ? `$ ${cmd} (background)` : `$ ${cmd}`
+    },
+  }
+
+  const job: ToolSpec<JobInput> = {
+    name: 'job',
+    description: [
+      'Inspect or control background jobs (commands started with bash `background: true`, or that ran past their timeout). You are told automatically when a job exits, so there is no need to poll.',
+      '- list: every job with its state, runtime and last output line.',
+      '- output: what the job printed since you last looked, capped like bash (`since_start: true` for everything).',
+      '- wait: block until the job exits, `pattern` (regex) appears in new output, or `timeout` seconds pass (default 60, max 600); returns the status and new output.',
+      '- send: write `input` to the job\'s stdin (jobs started with background: true only; no newline is added for you).',
+      '- kill: stop the job and every process it started (SIGTERM, then SIGKILL after 5s).',
+    ].join('\n'),
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'output', 'send', 'kill', 'wait'], description: 'What to do.' },
+        id: { type: 'integer', minimum: 1, description: 'Job number (all actions except list).' },
+        input: { type: 'string', description: 'send only: text to write to stdin, e.g. "y\\n".' },
+        since_start: { type: 'boolean', description: 'output only: return everything from the start instead of only what is new.' },
+        timeout: { type: 'integer', minimum: 1, maximum: 600, description: 'wait only: seconds to wait at most. Default 60.' },
+        pattern: { type: 'string', description: 'wait only: regex; stop waiting as soon as a new output line matches.' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    classify(input) {
+      if (input.action === 'send') return { effect: 'process', reason: `sends input to job ${input.id ?? '?'}` }
+      if (input.action === 'kill') return { effect: 'process', reason: `stops job ${input.id ?? '?'} and its child processes` }
+      return { effect: 'read' }
+    },
+    run: (input, ctx) => pm.job(input, ctx),
+    summarize(input) {
+      return input.action === 'list' ? 'job list' : `job ${input.action} ${input.id ?? ''}`.trim()
+    },
+  }
+
+  return [bash, job]
+}
+
+// ---------------------------------------------------------------- helpers
+
+function err(what: string, next: string, meta?: ToolResult['meta']): ToolResult {
+  return { isError: true, content: `Error: ${what}\nNext: ${next}`, ...(meta ? { meta } : {}) }
+}
+
+function oneLine(s: string, max: number): string {
+  const first = s.trim().split('\n')[0]
+  const t = s.trim().includes('\n') ? first + ' …' : first
+  return t.length > max ? t.slice(0, max - 1) + '…' : t
+}
+
+function clip(s: string, max: number): string {
+  return s.length > max ? `${s.slice(0, max)}…[+${s.length - max} chars]` : s
+}
+
+function exitLabel(job: Job): string {
+  if (job.state === 'killed') return job.stoppedBy === 'user' ? 'killed by you' : 'stopped by tack'
+  const e = job.exit
+  if (!e) return 'running'
+  return e.code !== null ? `exit ${e.code}` : `killed by ${e.signal}`
+}
+
+function exitShort(job: Job): string {
+  if (job.state === 'killed') return 'killed'
+  const e = job.exit
+  return e && e.code !== null ? `exited ${e.code}` : `died (${e?.signal ?? '?'})`
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve()
+    const t = setTimeout(done, ms)
+    function done() {
+      clearTimeout(t)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    signal.addEventListener('abort', done, { once: true })
+  })
+}
