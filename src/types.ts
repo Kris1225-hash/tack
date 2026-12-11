@@ -1,0 +1,371 @@
+// shared contracts. every module codes against these; keep them boring and stable.
+import type Anthropic from '@anthropic-ai/sdk'
+
+export type BetaMessageParam = Anthropic.Beta.Messages.BetaMessageParam
+export type BetaContentBlockParam = Anthropic.Beta.Messages.BetaContentBlockParam
+export type BetaContentBlock = Anthropic.Beta.Messages.BetaContentBlock
+export type BetaMessage = Anthropic.Beta.Messages.BetaMessage
+export type BetaToolUnion = Anthropic.Beta.Messages.BetaToolUnion
+export type BetaUsage = Anthropic.Beta.Messages.BetaUsage
+export type BetaToolResultBlockParam = Anthropic.Beta.Messages.BetaToolResultBlockParam
+export type BetaTextBlockParam = Anthropic.Beta.Messages.BetaTextBlockParam
+export type BetaImageBlockParam = Anthropic.Beta.Messages.BetaImageBlockParam
+export type BetaDocumentBlockParam = Anthropic.Beta.Messages.BetaRequestDocumentBlock
+
+/** what a tool_result block may carry */
+export type ToolResultBlock = BetaTextBlockParam | BetaImageBlockParam | BetaDocumentBlockParam
+
+// ---------------------------------------------------------------- json schema
+
+/** the subset of json schema tack's validator understands (src/tools/validate.ts) */
+export interface JSONSchema {
+  type?: 'object' | 'string' | 'number' | 'integer' | 'boolean' | 'array' | 'null' | Array<'object' | 'string' | 'number' | 'integer' | 'boolean' | 'array' | 'null'>
+  description?: string
+  properties?: Record<string, JSONSchema>
+  required?: string[]
+  items?: JSONSchema
+  enum?: Array<string | number | boolean | null>
+  additionalProperties?: boolean
+  minimum?: number
+  maximum?: number
+  minLength?: number
+  minItems?: number
+  maxItems?: number
+  default?: unknown
+}
+
+// ---------------------------------------------------------------- effects & permissions
+
+/**
+ * reversibility classes. this is the heart of tack's permission model:
+ * autonomy is granted by how undoable an action is, not by which tool it uses.
+ *
+ * - read:        no side effects. runs in parallel, never asks.
+ * - local:       changes files inside the workspace. reversible: tack checkpoints first.
+ * - process:     starts/stops local processes or touches local state outside the
+ *                workspace that a checkpoint can't restore (caches, package installs).
+ * - outward:     reaches beyond this machine in a way someone else can see
+ *                (git push, publishing, posting, sending, deploying, writing to remote apis).
+ * - destructive: irreversible damage is plausible (rm outside the workspace, sudo,
+ *                disk/system config, force-pushes, dropping databases).
+ */
+export type Effect = 'read' | 'local' | 'process' | 'outward' | 'destructive'
+
+export interface Classification {
+  effect: Effect
+  /** short human reason, shown in approval prompts. e.g. "git push sends commits to origin" */
+  reason?: string
+  /** absolute paths the call will write (if known); used for checkpoint scoping + receipts */
+  paths?: string[]
+}
+
+export type PermissionMode =
+  /** read only: everything except `read` is denied */
+  | 'plan'
+  /** ask before anything that isn't `read` */
+  | 'ask'
+  /** default. read + local run free (checkpointed); process/outward/destructive ask */
+  | 'auto'
+  /** read + local + process run free; outward/destructive ask */
+  | 'trusted'
+  /** nothing asks. for throwaway vms and sandboxes */
+  | 'yolo'
+
+export type Verdict = 'allow' | 'ask' | 'deny'
+
+export interface ApprovalRequest {
+  tool: string
+  summary: string
+  classification: Classification
+  /** raw tool input for "show details" */
+  input: unknown
+  agentId: string
+}
+
+/** decides allow/ask/deny for one classified call (src/policy.ts) */
+export interface Policy {
+  decide(tool: string, input: unknown, cls: Classification, mode: PermissionMode): Verdict
+  /** the user said "allow for this session": make similar calls pass without asking */
+  remember(tool: string, input: unknown, cls: Classification): void
+}
+
+export type ApprovalDecision =
+  | { kind: 'allow' }
+  /** allow and remember for this session (matching by tool + a rule key the policy picks) */
+  | { kind: 'allow_session' }
+  | { kind: 'deny'; feedback?: string }
+
+// ---------------------------------------------------------------- tools
+
+export interface ToolResult {
+  content: string | ToolResultBlock[]
+  isError?: boolean
+  /** ui-only extras. never sent to the model */
+  display?: ToolDisplay
+  /** structured facts for receipts/logs (e.g. shell sets {command, exitCode}). never sent to the model */
+  meta?: { command?: string; exitCode?: number | null; [k: string]: unknown }
+}
+
+export type ToolDisplay =
+  | { kind: 'diff'; path: string; diff: string; added: number; removed: number }
+  | { kind: 'text'; text: string }
+  | { kind: 'plan'; items: PlanItem[] }
+
+export interface ToolSpec<I = any> {
+  name: string
+  /** written for the model. say what it's for, when to use it, what comes back, and the sharp edges */
+  description: string
+  input_schema: JSONSchema
+  /** stream big inputs (file bodies, patches) as they're generated. input is validated client-side either way */
+  eagerInput?: boolean
+  /** classify one concrete call. drives permissions, checkpoints and parallel scheduling */
+  classify(input: I, ctx: ToolContext): Classification | Promise<Classification>
+  run(input: I, ctx: ToolContext): Promise<ToolResult>
+  /** one line for the ui, e.g. `read src/agent.ts:1-120`. falls back to the tool name */
+  summarize?(input: I): string
+  /**
+   * send this definition instead of {name, description, input_schema}. used for
+   * anthropic-defined client tools like `memory_20250818`, whose schema the model already knows
+   */
+  definition?: BetaToolUnion
+  /** hide the schema until tool search surfaces it (mcp tools) */
+  deferLoading?: boolean
+}
+
+// ---------------------------------------------------------------- services
+
+export interface StaleInfo {
+  kind: 'never_read' | 'changed' | 'deleted'
+  /** model-facing explanation incl. what to do next */
+  message: string
+}
+
+/** tracks what the model has seen, so edits can't clobber changes it never read */
+export interface FileLedger {
+  noteRead(absPath: string, content: string | Buffer, opts?: { partial?: boolean }): void
+  noteWrite(absPath: string, content: string | Buffer): void
+  noteDelete(absPath: string): void
+  /** null when the model's view of the file is current */
+  check(absPath: string): Promise<StaleInfo | null>
+  /** files read this session whose on-disk content changed behind the model's back (for reminders) */
+  externallyChanged(): Promise<string[]>
+}
+
+export interface CheckpointInfo {
+  id: string
+  label: string
+  /** ms epoch */
+  at: number
+  turn: number
+}
+
+export interface FileChange {
+  path: string // workspace-relative
+  status: 'added' | 'modified' | 'deleted'
+  added: number
+  removed: number
+}
+
+export interface RestoreResult {
+  restored: string[] // workspace-relative
+  removed: string[]
+}
+
+/** shadow-git snapshots of the workspace. makes `local` effects undoable */
+export interface Checkpointer {
+  readonly available: boolean
+  /**
+   * snapshot the whole workspace (respecting .gitignore). returns the checkpoint id;
+   * when nothing changed since the previous snapshot it returns that snapshot's id
+   * instead of making a new one. null only when checkpoints are unavailable.
+   * concurrent calls must be safe (serialize internally)
+   */
+  snapshot(label: string, turn: number): Promise<string | null>
+  list(): Promise<CheckpointInfo[]>
+  /** restore the whole workspace (or only `paths`) to checkpoint `id` */
+  restore(id: string, paths?: string[]): Promise<RestoreResult>
+  /** what changed in the workspace since checkpoint `id` (working tree vs that snapshot) */
+  changesSince(id: string): Promise<FileChange[]>
+  /** unified diff of one file vs a checkpoint, for the ui */
+  diff(id: string, path?: string): Promise<string>
+}
+
+/** one todos entry (research/03 §5.10): the full list is replaced on every update */
+export interface PlanItem {
+  content: string
+  status: 'pending' | 'in_progress' | 'completed'
+}
+
+export interface Question {
+  question: string
+  /** 2-4 concrete choices */
+  options?: Array<{ label: string; description?: string }>
+  multiSelect?: boolean
+  /** allow free text in addition to options (default true) */
+  allowOther?: boolean
+}
+
+export interface UIBridge {
+  readonly interactive: boolean
+  approve(req: ApprovalRequest): Promise<ApprovalDecision>
+  /**
+   * null when nobody is there to answer (headless) or the user dismissed it.
+   * otherwise the chosen option label(s) or the user's free text
+   */
+  ask(q: Question, agentId: string): Promise<{ kind: 'chose'; labels: string[] } | { kind: 'wrote'; text: string } | null>
+}
+
+/** handle the delegate tool uses to run a child agent */
+export interface SubagentRunner {
+  run(opts: {
+    task: string
+    /** 'explore' = read-only tools; 'work' = may edit (still checkpointed + permissioned) */
+    kind: 'explore' | 'work'
+    /** 'fast' = the cheap model (haiku), otherwise the configured one for that kind */
+    speed?: 'fast' | 'default'
+    /** follow up with a subagent that already finished (its id, e.g. "sub-2"); task is the follow-up */
+    continueId?: string
+    signal: AbortSignal
+    parentId: string
+  }): Promise<{ id: string; text: string; isError: boolean; usageUsd: number; rounds: number; toolCalls: number; transcriptPath: string }>
+}
+
+export interface ToolContext {
+  /** workspace root, absolute + realpath'd */
+  root: string
+  /** directory tack was started in (inside root) */
+  cwd: string
+  signal: AbortSignal
+  toolUseId: string
+  agentId: string
+  sessionId: string
+  /** per-session scratch dir (spilled outputs, etc). absolute */
+  scratchDir: string
+  files: FileLedger
+  checkpoints: Checkpointer
+  ui: UIBridge
+  subagents?: SubagentRunner
+  /** current plan (todo tool reads/writes it) */
+  plan: { get(): PlanItem[]; set(items: PlanItem[]): void }
+  /** queue a one-shot reminder for the model's next round (rendered as a turn-scoped system message) */
+  remind(text: string): void
+  emit(ev: AgentEvent): void
+  config: TackConfig
+}
+
+// ---------------------------------------------------------------- config
+
+export interface McpServerConfig {
+  command: string
+  args?: string[]
+  env?: Record<string, string>
+  cwd?: string
+  /** load this server's tool schemas up front instead of via tool search */
+  eager?: boolean
+}
+
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+export interface TackConfig {
+  model: string
+  effort: Effort
+  subagentModel: string
+  /** cheap model for explore subagents */
+  exploreModel: string
+  permissionMode: PermissionMode
+  /** 'updates' shows between-tool progress notes, 'summarized' shows reasoning summaries, 'omitted' shows nothing */
+  thinkingDisplay: 'updates' | 'summarized' | 'omitted'
+  maxTokens: number
+  /** server-side compaction trigger (input tokens) */
+  compactAt: number
+  /** clear old tool results once input passes this many tokens (server-side context editing). 0 = off */
+  clearToolResultsAt: number
+  /** 'error' surfaces history-editing bugs loudly (tests, --strict). 'drop_block' degrades */
+  prefixMismatch: 'error' | 'drop_block'
+  webTools: boolean
+  /** optional advisory token budget per user turn (task-budgets beta). 0 = off */
+  taskBudget: number
+  mcpServers: Record<string, McpServerConfig>
+  /** extra shell allow/ask rules: glob-ish patterns matched against the command string */
+  shellRules: { allow: string[]; ask: string[]; deny: string[] }
+  /** also load ~/.claude/CLAUDE.md as user instructions (it's where many people keep theirs) */
+  includeGlobalInstructions: boolean
+  /** where sessions, memories and checkpoints live */
+  dataDir: string
+}
+
+// ---------------------------------------------------------------- events (agent -> ui)
+
+export interface TurnReceipt {
+  files: FileChange[]
+  commands: Array<{ command: string; exitCode: number | null; ms: number }>
+  costUsd: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  ms: number
+  checkpoint: string | null
+}
+
+export type AgentEvent =
+  | { type: 'turn_start'; agentId: string }
+  | { type: 'text'; agentId: string; delta: string }
+  | { type: 'thinking'; agentId: string; delta: string }
+  | { type: 'block_end'; agentId: string }
+  | { type: 'tool_input'; agentId: string; id: string; name: string; bytes: number }
+  | { type: 'tool_start'; agentId: string; id: string; name: string; summary: string; input: unknown }
+  | { type: 'tool_end'; agentId: string; id: string; name: string; result: ToolResult; ms: number }
+  | { type: 'server_tool'; agentId: string; name: string; summary: string }
+  | { type: 'usage'; agentId: string; usage: BetaUsage; costUsd: number; contextTokens: number; contextWindow: number }
+  | { type: 'notice'; agentId: string; level: 'info' | 'warn' | 'error'; text: string }
+  | { type: 'plan'; agentId: string; items: PlanItem[] }
+  /** send_to_user: show this verbatim, right now */
+  | { type: 'message_to_user'; agentId: string; text: string }
+  | { type: 'compacted'; agentId: string }
+  | { type: 'turn_end'; agentId: string; stopReason: string; receipt: TurnReceipt }
+
+// ---------------------------------------------------------------- runtime (what the ui drives)
+
+export interface SessionStats {
+  model: string
+  effort: Effort
+  permissionMode: PermissionMode
+  turns: number
+  costUsd: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  /** tokens in the context as of the last request */
+  contextTokens: number
+  contextWindow: number
+}
+
+export interface RuntimeHandle {
+  readonly config: TackConfig
+  readonly sessionId: string
+  readonly root: string
+  readonly busy: boolean
+  /** subscribe to agent events (main agent + subagents). returns an unsubscribe fn */
+  on(listener: (ev: AgentEvent) => void): () => void
+  /** run one user turn to completion. `images` are absolute paths attached to the message */
+  send(text: string, images?: string[]): Promise<void>
+  /** steer a running turn: the text reaches the model at its next tool round. false if idle */
+  interject(text: string): boolean
+  /** abort the running turn (keeps the transcript valid) */
+  interrupt(): void
+  /** cache-safe: appended as a per-message effort change, not a top-level edit */
+  setEffort(e: Effort): void
+  /** resets the prompt cache; thinking from the old model is dropped server-side */
+  setModel(model: string): void
+  setPermissionMode(mode: PermissionMode): void
+  /** restore the workspace to how it was before the last turn that changed files */
+  undo(): Promise<RestoreResult | null>
+  checkpoints(): Promise<CheckpointInfo[]>
+  rewind(checkpointId: string): Promise<RestoreResult>
+  /** files changed this session vs the session-start checkpoint */
+  sessionChanges(): Promise<FileChange[]>
+  stats(): SessionStats
+  plan(): PlanItem[]
+  close(): Promise<void>
+}
