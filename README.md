@@ -115,11 +115,13 @@ tack follows anthropic's "unhobbling agent harnesses" guidance and was audited w
 ## install
 
 ```sh
-cd ~/Projects/ai-ml/harness
+git clone https://github.com/Kris1225-hash/tack && cd tack
 npm install
-npm link            # puts `tack` on your PATH (node 24+; runs .ts directly)
+npm link            # puts `tack` on your PATH (node 24+; runs .ts directly, no build step)
 ant auth login      # or export ANTHROPIC_API_KEY
 ```
+
+optional: `tmux` (for `term`), `rg` / `fd` (faster search through bash).
 
 ## use
 
@@ -197,3 +199,7 @@ npm run typecheck
 ```
 
 the agent-loop suite runs against a scripted fake of the streaming client and checks the invariants directly: every request's history is a byte-prefix of the next, every `tool_use` gets exactly one result even across ctrl-c, refusals never reach history, and a reminder is never left at the tail.
+
+## license
+
+[AGPL-3.0-or-later](LICENSE). tack is meant to be a free agent harness: you can use, study, change and share it, and anyone who distributes a modified version, or runs one as a network service, has to publish their source under the same license.
