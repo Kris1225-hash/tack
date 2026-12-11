@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { buildRequest, caps, contextTokens, costOf } from './api.ts'
 import type { Transcript } from './transcript.ts'
 import { validate } from './tools/validate.ts'
+import type { CommandReviewer } from './reviewer.ts'
 import type {
   AgentEvent,
   BetaContentBlockParam,
@@ -42,6 +43,8 @@ type ToolUseBlock = Anthropic.Beta.Messages.BetaToolUseBlock
 /** hard ceiling on one tool result. tools should page/truncate smarter than this themselves */
 const RESULT_CHAR_CAP = 60_000
 
+const RANK: Record<string, number> = { read: 0, local: 1, process: 2, outward: 3, destructive: 4 }
+
 export interface AgentDeps {
   id: string
   client: Anthropic
@@ -65,6 +68,8 @@ export interface AgentDeps {
   maxRounds?: number
   /** nobody is watching (headless): nudge the model on when it stops with open todos */
   autonomous?: boolean
+  /** the reviewer model for review mode / "let it decide" approvals */
+  reviewer?: CommandReviewer
 }
 
 interface Prepared {
@@ -100,6 +105,8 @@ export class Agent {
   #d: AgentDeps
   #tools = new Map<string, ToolSpec>()
   #busy = false
+  /** the turn is past its last model request: new interjections can't reach it anymore */
+  #wrapping = false
   #abort: AbortController | null = null
   #plan: PlanItem[] = []
   #reminders: string[] = []
@@ -114,6 +121,9 @@ export class Agent {
   #toolCalls = 0
   /** staged messages: sent with the next request, committed only with the reply to them */
   #pending: BetaMessageParam[] = []
+  /** what got denied this session (fed to the reviewer so workarounds are recognizable) */
+  #denials: string[] = []
+  #trippedNoticed = false
   #container: string | undefined
 
   constructor(deps: AgentDeps) {
@@ -148,9 +158,14 @@ export class Agent {
     this.#reminders.push(text)
   }
 
+  /** notes that arrived too late for this agent's last round (a subagent's job events) */
+  takeReminders(): string[] {
+    return this.#reminders.splice(0)
+  }
+
   /** the user typed while the agent was working. delivered at the next tool round */
   interject(text: string): boolean {
-    if (!this.#busy) return false
+    if (!this.#busy || this.#wrapping) return false
     this.#interjections.push(text)
     return true
   }
@@ -165,16 +180,36 @@ export class Agent {
     this.#pendingEffort = e
   }
 
-  setModel(model: string): void {
-    if (model === this.model) return
+  /** returns an error message instead of switching when the model can't continue this session */
+  setModel(model: string): string | null {
+    if (model === this.model) return null
+    const hasSystemMessages = this.transcript.messages.some((m) => m.role === 'system')
+    if (hasSystemMessages && !caps(model).systemMessages) {
+      return `${model} can't read mid-conversation system messages, and this session already has some. start a new session (tack -m ${model}) to use it.`
+    }
     this.model = model
+    if (this.#d.config.speed === 'fast' && !caps(model).fast) {
+      this.#d.config.speed = 'standard'
+      this.#emit({ type: 'notice', agentId: this.id, level: 'info', text: `${model} has no fast mode, so speed is back to standard.` })
+    }
     this.#emit({ type: 'notice', agentId: this.id, level: 'info', text: `model → ${model}. the prompt cache restarts, and thinking from the previous model is dropped server-side.` })
+    return null
+  }
+
+  /** returns an error message when the current model can't run fast */
+  setSpeed(speed: 'standard' | 'fast'): string | null {
+    if (speed === this.#d.config.speed) return null
+    if (speed === 'fast' && !caps(this.model).fast) return `${this.model} doesn't support fast mode. it's on claude-opus-5-5, claude-fable-5-2 and claude-mythos-5-2.`
+    this.#d.config.speed = speed
+    this.#emit({ type: 'notice', agentId: this.id, level: 'info', text: speed === 'fast' ? `fast mode on: ~2.5x faster output at premium prices (${caps(this.model).fastPrice ? `$${caps(this.model).fastPrice!.in}/$${caps(this.model).fastPrice!.out} per MTok` : 'premium rates'}). the prompt cache restarts.` : 'fast mode off. the prompt cache restarts.' })
+    return null
   }
 
   /** run one user turn until the model stops. never throws; errors become notices */
   async runTurn(content: string | BetaContentBlockParam[]): Promise<{ stopReason: string; text: string }> {
     if (this.#busy) throw new Error('agent is busy')
     this.#busy = true
+    this.#wrapping = false
     this.#abort = new AbortController()
     this.#commands = []
     const turn = ++this.totals.turns
@@ -238,9 +273,10 @@ export class Agent {
         if (msg.stop_reason === 'pause_turn') continue // a server tool loop paused; resend to resume it
 
         const calls = content.filter((b): b is ToolUseBlock => b.type === 'tool_use')
-        if (msg.stop_reason === 'max_tokens' && calls.length > 0) {
+        const cutOff = msg.stop_reason === 'max_tokens' || msg.stop_reason === 'model_context_window_exceeded'
+        if (cutOff && calls.length > 0) {
           // a cut-off tool input can still parse; never run it. answer it so history stays valid
-          this.#stage({ role: 'user', content: calls.map((c) => truncatedResult(c, this.#d.config.maxTokens)) })
+          this.#stage({ role: 'user', content: calls.map((c) => truncatedResult(c, this.#d.config.maxTokens, msg.stop_reason === 'model_context_window_exceeded')) })
           if (++truncations > 2) {
             this.#notice('error', 'stopped: tool inputs kept getting truncated at max_tokens.')
             break
@@ -254,6 +290,13 @@ export class Agent {
         }
 
         if (calls.length === 0) {
+          // the user typed while this final answer was being written: they were told it would
+          // reach the model, so it does, now, instead of riding along with some later turn
+          if (this.#interjections.length && (msg.stop_reason === 'end_turn' || msg.stop_reason === 'stop_sequence')) {
+            this.#stage({ role: 'user', content: this.#interjections.splice(0).map((t) => ({ type: 'text' as const, text: `(the user sent this while you were working)\n${t}` })) })
+            await this.#stageReminders(null)
+            continue
+          }
           // unattended runs: ending with open todos is a report, not proof the work is done
           const open = this.#plan.filter((i) => i.status !== 'completed')
           if (this.#d.autonomous && open.length && nudges < 2 && msg.stop_reason === 'end_turn') {
@@ -291,9 +334,14 @@ export class Agent {
       stopReason = 'error'
       this.#notice('error', describeError(err))
     } finally {
+      this.#wrapping = true
       // whatever never got a reply: keep the user's words and any tool results (they answer
       // committed tool_use blocks), drop turn-scoped reminders (nothing depends on them)
       this.#dropPending()
+      // typed mid-turn but the turn ended (ctrl-c, error, refusal, a limit) before a tool round
+      // could carry it: say so, rather than slipping it into some later, unrelated turn
+      const unsent = this.#interjections.splice(0)
+      if (unsent.length) this.#notice('warn', `this didn't reach the model before the turn ended; send it again if it still applies: ${unsent.map((t) => JSON.stringify(t.length > 200 ? t.slice(0, 199) + '…' : t)).join(', ')}`)
       const receipt = await this.#receipt(startCheckpoint, before, started)
       if (startCheckpoint && receipt.files.length > 0) this.turnCheckpoints.push({ turn, id: startCheckpoint })
       this.transcript.log({ type: 'receipt', turn, stopReason, receipt })
@@ -335,6 +383,9 @@ export class Agent {
         const wait = retryDelay(err, transient.attempts)
         if (wait === null) throw err
         transient.attempts++
+        // whatever streamed before the drop is void: close the open block, and the notice tells
+        // uis that the answer starts over (headless keeps only the final attempt's text)
+        this.#emit({ type: 'block_end', agentId: this.id })
         this.#notice('warn', `${describeError(err)} — retrying in ${Math.round(wait / 1000)}s (attempt ${transient.attempts})`)
         await sleep(wait, signal).catch(() => {})
       }
@@ -431,6 +482,7 @@ export class Agent {
     const prepared = await Promise.all(calls.map((c) => this.#prepare(c)))
     const results = new Map<string, ToolResult>()
     let checkpointed = false
+    let effectRan = false
 
     // consecutive read-only calls run together; anything with effects runs alone, in order
     const groups: Prepared[][] = []
@@ -454,20 +506,38 @@ export class Agent {
               return
             }
             const spec = p.spec!
-            const cls = p.cls!
+            let cls = p.cls!
+            let verdict = p.verdict!
             this.#emit({ type: 'tool_start', agentId: this.id, id: p.block.id, name: spec.name, summary: this.#summary(p), input: p.input })
             const t0 = Date.now()
             let result: ToolResult
-            if (p.verdict === 'ask') {
-              const decision = await this.#d.ui.approve({ tool: spec.name, summary: this.#summary(p), classification: cls, input: p.input, agentId: this.id })
-              if (decision.kind === 'deny') {
-                result = { isError: true, content: `the user declined this ${spec.name} call.${decision.feedback ? ` their note: ${decision.feedback}` : ''} don't retry it another way; adjust the approach or ask.` }
+            // every call in a round was classified before any ran. once something with effects
+            // has run (`ln -s ~ link`), a later call (`echo >> link/.zshrc`) may land somewhere
+            // worse than it was judged for, so effectful calls are judged again right before running
+            if (cls.effect !== 'read' && effectRan) {
+              const again = await Promise.resolve(spec.classify(p.input, this.#ctx(p.block.id))).catch(() => cls)
+              if (RANK[again.effect] > RANK[cls.effect]) {
+                cls = again
+                const d = this.#decide(spec.name, p.input, cls)
+                if (d.verdict === 'deny') {
+                  result = { isError: true, content: `blocked: ${d.reason || cls.reason || spec.name}. (an earlier call in this batch changed what this one would do.) don't work around it.` }
+                  this.#emit({ type: 'tool_end', agentId: this.id, id: p.block.id, name: spec.name, result, ms: Date.now() - t0 })
+                  settle(p, result)
+                  return
+                }
+                if (d.verdict === 'ask') verdict = 'ask'
+              }
+            }
+            if (verdict === 'ask') {
+              const blocked = await this.#authorize(p, spec, cls)
+              if (blocked) {
+                result = blocked
                 this.#emit({ type: 'tool_end', agentId: this.id, id: p.block.id, name: spec.name, result, ms: Date.now() - t0 })
                 settle(p, result)
                 return
               }
-              if (decision.kind === 'allow_session') this.#d.policy.remember(spec.name, p.input, cls)
             }
+            if (cls.effect !== 'read') effectRan = true
             if (cls.effect !== 'read' && !checkpointed && this.#d.checkpoints.available) {
               checkpointed = true
               await this.#d.checkpoints.snapshot(`${this.id} turn ${turn} round ${round}: before ${spec.name}`, turn).catch(() => null)
@@ -518,7 +588,7 @@ export class Agent {
       return { block, spec, input, early: { isError: true, content: `${spec.name}: ${(err as Error).message}` } }
     }
     const mode = this.#d.config.permissionMode
-    const decision = this.#d.policy.evaluate?.(spec.name, input, cls, mode) ?? { verdict: this.#d.policy.decide(spec.name, input, cls, mode), reason: '' }
+    const decision = this.#decide(spec.name, input, cls)
     const verdict = decision.verdict
     if (verdict === 'deny') {
       return {
@@ -537,6 +607,122 @@ export class Agent {
       }
     }
     return { block, spec, input, cls, verdict }
+  }
+
+  /** policy verdict + reason. review mode uses auto's table; its asks go to the reviewer */
+  #decide(tool: string, input: unknown, cls: Classification): { verdict: Verdict; reason: string } {
+    const mode = this.#d.config.permissionMode === 'review' ? 'auto' : this.#d.config.permissionMode
+    return this.#d.policy.evaluate?.(tool, input, cls, mode) ?? { verdict: this.#d.policy.decide(tool, input, cls, mode), reason: '' }
+  }
+
+  /**
+   * a call that needs a yes. in review mode (or when the user hands it over) the reviewer
+   * model decides; otherwise the human. returns null to proceed, or the result to send back
+   */
+  async #authorize(p: Prepared, spec: ToolSpec, cls: Classification): Promise<ToolResult | null> {
+    const ui = this.#d.ui
+    const reviewer = this.#d.reviewer
+    const summary = this.#summary(p)
+    let note: string | undefined
+    const reviewed = async (): Promise<ToolResult | null | 'undecided'> => {
+      const v = await this.#review(p, spec, cls, summary)
+      if (v === 'allow') return null
+      if (typeof v === 'object') return v
+      note = `the reviewer couldn't decide this one`
+      return 'undecided'
+    }
+
+    if (reviewer && this.#d.config.permissionMode === 'review') {
+      // after 3 denials in a row (or 20 in all) the loop is probably fighting the reviewer:
+      // bring the human back in rather than letting it grind on
+      if (reviewer.tripped && ui.interactive) {
+        if (!this.#trippedNoticed) {
+          this.#trippedNoticed = true
+          this.#notice('warn', `the reviewer has denied ${reviewer.consecutiveDenials >= 3 ? '3 calls in a row' : '20 calls this session'}; asking you directly for now.`)
+        }
+        note = 'the reviewer has been denying a lot, so you decide'
+      } else {
+        const r = await reviewed()
+        if (r !== 'undecided') return r
+        if (!ui.interactive) return { isError: true, content: `not run: the reviewer couldn't decide on this ${spec.name} call and nobody is here to approve it. take a different approach or explain what you needed.` }
+      }
+    }
+
+    for (let asked = 0; ; asked++) {
+      const decision = await ui.approve({ tool: spec.name, summary, classification: cls, input: p.input, agentId: this.id, reviewerAvailable: !!reviewer && asked === 0, reviewerNote: note })
+      if (decision.kind === 'allow') return null
+      if (decision.kind === 'allow_session') {
+        this.#d.policy.remember(spec.name, p.input, cls)
+        return null
+      }
+      if (decision.kind === 'deny') {
+        this.#denials.push(`${summary} (declined by the user${decision.feedback ? `: ${decision.feedback}` : ''})`)
+        return { isError: true, content: `the user declined this ${spec.name} call.${decision.feedback ? ` their note: ${decision.feedback}` : ''} don't retry it another way; adjust the approach or ask.` }
+      }
+      // review / review_session
+      if (!reviewer || asked > 0) return { isError: true, content: `not run: no decision was made on this ${spec.name} call.` }
+      if (decision.kind === 'review_session') {
+        this.#d.config.permissionMode = 'review'
+        this.#notice('info', `review mode on: ${reviewer.model} answers permission prompts from now on (/mode auto to take them back).`)
+      }
+      const r = await reviewed()
+      if (r !== 'undecided') return r
+    }
+  }
+
+  /** 'allow', a blocked ToolResult, or 'undecided' */
+  async #review(p: Prepared, spec: ToolSpec, cls: Classification, summary: string): Promise<'allow' | ToolResult | 'undecided'> {
+    const reviewer = this.#d.reviewer!
+    const v = await reviewer.review(
+      {
+        tool: spec.name,
+        input: p.input,
+        summary,
+        classification: cls,
+        userIntent: this.#recentUserIntent(),
+        agentNote: this.#recentAgentNote(),
+        root: this.#d.root,
+        priorDenials: this.#denials,
+      },
+      this.#abort?.signal,
+    )
+    this.totals.costUsd += v.costUsd
+    this.#emit({ type: 'review', agentId: this.id, id: p.block.id, tool: spec.name, summary, decision: v.decision, risk: v.risk, reason: v.reason, model: v.model, ms: v.ms })
+    this.transcript.log({ type: 'review', tool: spec.name, summary, ...v })
+    if (v.decision === 'allow') return 'allow'
+    if (v.decision === 'deny') {
+      this.#denials.push(`${summary} (denied by the reviewer: ${v.reason})`)
+      return { isError: true, content: `the reviewer (${v.model}) blocked this ${spec.name} call: ${v.reason} don't work around it. take a different approach, or ask the user if it's truly needed.` }
+    }
+    return 'undecided'
+  }
+
+  /** the user's own words from the last couple of turns (no preamble, no tool results) */
+  #recentUserIntent(): string {
+    const texts: string[] = []
+    const all = [...this.transcript.messages, ...this.#pending]
+    for (let i = all.length - 1; i >= 0 && texts.length < 3; i--) {
+      const m = all[i]
+      if (m.role !== 'user') continue
+      const blocks = typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : (m.content as Array<{ type: string; text?: string }>)
+      for (const b of blocks) {
+        if (b.type !== 'text' || !b.text) continue
+        if (b.text.startsWith('<environment>') || b.text.startsWith('<system-reminder>') || b.text.startsWith('[automatic message from tack')) continue
+        texts.unshift(b.text)
+      }
+    }
+    return texts.join('\n---\n')
+  }
+
+  /** what the agent said (text or progress notes) in the response that made this call */
+  #recentAgentNote(): string | undefined {
+    const last = this.transcript.last()
+    if (!last || last.role !== 'assistant' || !Array.isArray(last.content)) return undefined
+    const said = (last.content as Array<{ type: string; text?: string; thinking?: string }>)
+      .map((b) => (b.type === 'text' ? b.text : b.type === 'thinking' ? b.thinking : ''))
+      .filter((t): t is string => !!t && !!t.trim())
+      .join('\n')
+    return said || undefined
   }
 
   #ctx(toolUseId: string): ToolContext {
@@ -677,12 +863,13 @@ function toResultBlock(id: string, r: ToolResult): BetaToolResultBlockParam {
   return block
 }
 
-function truncatedResult(c: ToolUseBlock, maxTokens: number): BetaToolResultBlockParam {
+function truncatedResult(c: ToolUseBlock, maxTokens: number, contextFull = false): BetaToolResultBlockParam {
+  const why = contextFull ? 'the context window filled up' : `your response hit the ${maxTokens}-token output limit`
   return {
     type: 'tool_result',
     tool_use_id: c.id,
     is_error: true,
-    content: `not run: your response hit the ${maxTokens}-token output limit while writing this call, so its input is cut off. split it up — e.g. write a large file as a skeleton first, then fill it with several edit calls.`,
+    content: `not run: ${why} while writing this call, so its input is cut off. split it up — e.g. write a large file as a skeleton first, then fill it with several edit calls.`,
   }
 }
 
@@ -711,7 +898,12 @@ export function echoable(content: BetaMessage['content']): BetaContentBlockParam
   }) as unknown as BetaContentBlockParam[]
 }
 
+/** the notice the loop emits before re-sending a request whose response was lost */
+export const RETRY_NOTICE = / — retrying in \d+s \(attempt \d+\)$/
+
 function retryDelay(err: unknown, attempts: number): number | null {
+  // no credentials at all: waiting won't produce some
+  if (err instanceof Anthropic.CredentialsError) return null
   if (err instanceof Anthropic.APIError) {
     const status = err.status ?? 0
     const overloaded = status === 529 || /overloaded/i.test(String((err as { error?: unknown }).error ? JSON.stringify((err as { error?: unknown }).error) : err.message))
@@ -725,10 +917,14 @@ function retryDelay(err: unknown, attempts: number): number | null {
   return attempts < 2 ? 1500 * (attempts + 1) : null
 }
 
+const AUTH_HINT = 'sign in with `ant auth login`, or export ANTHROPIC_API_KEY, then try again.'
+
 function describeError(err: unknown): string {
+  if (err instanceof Anthropic.CredentialsError) return `no anthropic credentials found. ${AUTH_HINT}`
   if (err instanceof Anthropic.APIError) {
     const body = (err as { error?: { error?: { message?: string } } }).error?.error?.message
-    return `api error ${err.status ?? ''}: ${body ?? err.message}`.trim()
+    const line = `api error ${err.status ?? ''}: ${body ?? err.message}`.trim()
+    return err.status === 401 ? `${line}. ${AUTH_HINT}` : line
   }
   return (err as Error)?.message ?? String(err)
 }

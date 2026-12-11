@@ -127,6 +127,16 @@ export function toolHint(ev: { name: string; result: ToolResult; ms: number }, t
 
   if (r.display?.kind === 'plan') return { glyph: t.green(GLYPH.ok), text: t.dim('plan updated'), body: [] }
 
+  // term: the header line says what matters (state, why a wait ended), not the row count
+  if (ev.name === 'term') {
+    const head = /^\[term (t\d+) · .*? · \d+x\d+ · (running|exited -?\d+|exited \?)(?: · cursor row \d+ col \d+)?(?: · (.+?))?\]/.exec(text)
+    if (head) {
+      const state = head[2].startsWith('exited') ? t.yellow(head[2]) : t.dim(head[2])
+      const extra = head[3] ? t.dim(` · ${truncate(head[3], Math.max(12, room - 30))}`) : ''
+      return { glyph: t.green(GLYPH.ok), text: `${t.dim(head[1])} ${state}${extra}${slow}`, body: [] }
+    }
+  }
+
   // a ui-only note from the tool: a few dim lines under the call
   const body =
     r.display?.kind === 'text'

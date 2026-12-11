@@ -5,8 +5,8 @@ import { spawn } from 'node:child_process'
 import { readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
-import type { ToolResult } from '../types.ts'
-import { resolvePath } from './paths.ts'
+import type { Classification, ToolContext, ToolResult } from '../types.ts'
+import { credentialPath, resolvePath } from './paths.ts'
 
 /** knobs for tests and odd machines: set a backend to false to force the node fallback */
 export interface FsToolOptions {
@@ -416,4 +416,15 @@ export function runProcess(
       child.stdin!.end(opts.input)
     }
   })
+}
+
+/**
+ * reads run in parallel and never ask, which is right for project files but not for ssh keys
+ * and cloud tokens: once read they're in the transcript, and from there one GET away from
+ * leaving. so reading a credential file asks first
+ */
+export function credentialRead(path: string | undefined, ctx: ToolContext, dirs = false): Classification {
+  if (!path || !path.trim()) return { effect: 'read' }
+  const label = credentialPath(canonicalPath(ctx.root, path), { dirs }) ?? credentialPath(resolvePath(ctx.root, path), { dirs })
+  return label ? { effect: 'process', reason: `reads credentials (${label}), which would then be in the transcript` } : { effect: 'read' }
 }

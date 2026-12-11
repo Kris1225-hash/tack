@@ -52,6 +52,20 @@ const SECRET_PATTERNS: RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
   /\bxox[abposr]-[A-Za-z0-9-]{10,}/,
   /\bAIza[0-9A-Za-z_-]{35}\b/,
+  /\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}/, // stripe secret / restricted keys
+  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/, // jwt
+  /\bnpm_[A-Za-z0-9]{36}\b/,
+  /\bpypi-[A-Za-z0-9_-]{50,}/,
+  /\bhf_[A-Za-z]{30,}\b/,
+  /\bglpat-[A-Za-z0-9_-]{20,}/,
+  /\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/, // sendgrid
+  /\bdop_v1_[a-f0-9]{64}\b/,
+  /\bxapp-\d-[A-Za-z0-9-]{10,}/,
+  /hooks\.slack\.com\/services\/T[A-Za-z0-9]+\/B[A-Za-z0-9]+\/[A-Za-z0-9]{16,}/,
+  /discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{30,}/,
+  /\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b/, // telegram bot token
+  /\b[MN][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b/, // discord bot token
+  /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:(?![^\s/@]*\$\{)[^\s/@]{6,}@[^\s/]+/i, // credentials inside a url
 ]
 const ASSIGNMENT = /(?:token|key|secret|passw(?:or)?d|pwd|credential)s?["']?\s*[:=]\s*["'`]?([^\s"'`,;]{16,})/gi
 

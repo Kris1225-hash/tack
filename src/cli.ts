@@ -1,9 +1,37 @@
 // entrypoint: parse flags, build a runtime, hand it to the repl or the headless runner.
 import { parseArgs } from 'node:util'
+import { join } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { EFFORTS, MODES, loadConfig } from './config.ts'
 import { createRuntime, listSessions, workspaceRoot } from './runtime.ts'
-import type { Effort, PermissionMode, TackConfig } from './types.ts'
+import type { Effort, PermissionMode, RuntimeHandle, TackConfig } from './types.ts'
+
+let runtime: RuntimeHandle | null = null
+let outputGone = false
+/**
+ * the reader went away (`tack -p … | head`) or the terminal did: stop the way SIGPIPE stops
+ * other tools, but through close() so jobs and terminals don't outlive us. no stack trace
+ */
+function onOutputError(): void {
+  if (outputGone) return
+  outputGone = true
+  void Promise.resolve(runtime?.close())
+    .catch(() => {})
+    .finally(() => process.exit(141))
+}
+process.stdout.on('error', onOutputError)
+process.stderr.on('error', onOutputError)
+
+/**
+ * process.exit() drops whatever is still queued for a pipe (macOS pipes are async): a slow
+ * reader of `--json` would lose the tail, final result line included. flush first
+ */
+function exitAfterFlush(code: number): void {
+  const streams = [process.stdout, process.stderr].filter((s) => !s.destroyed && s.writableLength > 0)
+  if (!streams.length || outputGone) process.exit(code)
+  let left = streams.length
+  for (const s of streams) s.write('', () => --left === 0 && process.exit(code))
+}
 
 const HELP = `tack — an anthropic-first agent harness
 
@@ -13,11 +41,14 @@ usage
   tack -p --json <prompt>       headless with an ndjson event stream on stdout
   tack -r [id]                  resume the latest session here (or the one matching id)
   tack sessions                 list this workspace's sessions
+  tack models [--refresh]       models your credential can use, and which run in fast mode
 
 options
   -m, --model <id>              model (default claude-opus-5-5)
   -e, --effort <level>          low | medium | high | xhigh | max
-      --mode <mode>             plan | ask | auto | trusted | yolo   (permission mode)
+      --mode <mode>             plan | ask | auto | review | trusted | yolo   (permission mode)
+      --review                  shorthand for --mode review (a reviewer model answers permission prompts)
+      --fast                    fast mode (opus 5.5, fable 5.2, mythos 5.2): faster output, premium price
       --plan                    shorthand for --mode plan (read-only)
       --yolo                    shorthand for --mode yolo (nothing asks; sandboxes only)
       --display <d>             updates | summarized | omitted   (what to show of thinking)
@@ -30,11 +61,44 @@ options
 stdin is appended to the prompt when piped:  git diff | tack -p "review this"
 `
 
-async function readStdin(): Promise<string> {
+/**
+ * piped stdin. with a prompt it's optional extra input, so if nothing arrives within
+ * `firstByteMs` we go on without it (some harnesses leave stdin open and silent forever).
+ * once data starts flowing, it's read to eof. without a prompt it waits: stdin is the prompt
+ */
+async function readStdin(firstByteMs: number | null): Promise<string> {
   if (process.stdin.isTTY) return ''
-  const chunks: Buffer[] = []
-  for await (const c of process.stdin) chunks.push(c as Buffer)
-  return Buffer.concat(chunks).toString('utf8')
+  const stdin = process.stdin
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = []
+    let timer: NodeJS.Timeout | null = null
+    const done = () => {
+      if (timer) clearTimeout(timer)
+      stdin.off('data', onData)
+      stdin.off('end', done)
+      stdin.off('error', done)
+      stdin.pause()
+      resolve(Buffer.concat(chunks).toString('utf8'))
+    }
+    const onData = (c: Buffer) => {
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      chunks.push(c)
+    }
+    stdin.on('data', onData)
+    stdin.once('end', done)
+    stdin.once('error', done)
+    if (firstByteMs !== null) {
+      timer = setTimeout(() => {
+        if (!chunks.length) {
+          process.stderr.write('tack: stdin stayed silent, going on without it (pipe something in, or use < /dev/null)\n')
+          done()
+        }
+      }, firstByteMs)
+    }
+  })
 }
 
 async function main(): Promise<number> {
@@ -49,6 +113,9 @@ async function main(): Promise<number> {
       mode: { type: 'string' },
       plan: { type: 'boolean' },
       yolo: { type: 'boolean' },
+      review: { type: 'boolean' },
+      fast: { type: 'boolean' },
+      refresh: { type: 'boolean' },
       display: { type: 'string' },
       budget: { type: 'string' },
       'no-web': { type: 'boolean' },
@@ -74,7 +141,7 @@ async function main(): Promise<number> {
     if (!EFFORTS.includes(values.effort as Effort)) throw new Error(`--effort must be one of ${EFFORTS.join(', ')}`)
     overrides.effort = values.effort as Effort
   }
-  const mode = values.plan ? 'plan' : values.yolo ? 'yolo' : values.mode
+  const mode = values.plan ? 'plan' : values.yolo ? 'yolo' : values.review ? 'review' : values.mode
   if (mode) {
     if (!MODES.includes(mode as PermissionMode)) throw new Error(`--mode must be one of ${MODES.join(', ')}`)
     overrides.permissionMode = mode as PermissionMode
@@ -83,6 +150,7 @@ async function main(): Promise<number> {
   if (values.budget) overrides.taskBudget = Number(values.budget)
   if (values['no-web']) overrides.webTools = false
   if (values.strict) overrides.prefixMismatch = 'error'
+  if (values.fast) overrides.speed = 'fast'
 
   if (positionals[0] === 'sessions') {
     const root = workspaceRoot(process.cwd())
@@ -92,17 +160,36 @@ async function main(): Promise<number> {
     return 0
   }
 
+  if (positionals[0] === 'models' && positionals.length === 1) {
+    const root = workspaceRoot(process.cwd())
+    const config = loadConfig(root, overrides)
+    const { default: Anthropic } = await import('@anthropic-ai/sdk')
+    const { discoverModels, sortModels, credentialKind } = await import('./models.ts')
+    const client = new Anthropic({ maxRetries: 2 })
+    const cat = await discoverModels(client, { cacheFile: join(config.dataDir, 'models.json'), refresh: !!values.refresh })
+    const kind = credentialKind(client)
+    process.stdout.write(`${cat.models.length} models for this ${kind === 'api_key' ? 'api key' : kind === 'oauth' ? 'login' : 'credential'} (checked ${new Date(cat.at).toLocaleString()}${values.refresh ? '' : '; --refresh re-checks'})\n`)
+    const w = Math.max(...cat.models.map((m) => m.id.length))
+    for (const m of sortModels(cat.models)) {
+      const ctx = m.contextWindow ? `${m.contextWindow >= 1_000_000 ? `${m.contextWindow / 1_000_000}M` : `${Math.round(m.contextWindow / 1000)}k`}` : '?'
+      const fast = m.fast === true ? 'fast ⚡' : m.fast === null ? 'fast ?' : ''
+      process.stdout.write(`  ${m.id.padEnd(w)}  ${ctx.padStart(4)} ctx  ${fast}${m.lifecycle === 'deprecated' ? '  (deprecated)' : ''}${m.id === config.model ? '  ← default' : ''}\n`)
+    }
+    return 0
+  }
+
   let prompt = positionals.join(' ')
   const resume = values.resume ? (positionals.length === 1 && /^\d{8}-\d{4}/.test(positionals[0]) ? positionals[0] : 'latest') : undefined
   if (resume && resume !== 'latest') prompt = ''
 
   if (values.print) {
-    const piped = await readStdin()
+    const piped = await readStdin(prompt.trim() ? 2000 : null)
     if (piped) prompt = prompt ? `${prompt}\n\n<stdin>\n${piped}\n</stdin>` : piped
     if (!prompt.trim()) throw new Error('-p needs a prompt (as an argument or on stdin)')
     const { HeadlessUI, runHeadless } = await import('./ui/headless.ts')
     const ui = new HeadlessUI({ json: !!values.json })
-    const rt = await createRuntime({ cwd: process.cwd(), ui, overrides, resume, noMcp: values['no-mcp'] })
+    const rt = await createRuntime({ cwd: process.cwd(), ui, overrides, resume, noMcp: values['no-mcp'], cleanupOnExit: true })
+    runtime = rt
     try {
       return await runHeadless(rt, prompt, { json: !!values.json })
     } finally {
@@ -112,7 +199,8 @@ async function main(): Promise<number> {
 
   const { TerminalUI, runRepl } = await import('./ui/terminal.ts')
   const ui = new TerminalUI()
-  const rt = await createRuntime({ cwd: process.cwd(), ui, overrides, resume, noMcp: values['no-mcp'] })
+  const rt = await createRuntime({ cwd: process.cwd(), ui, overrides, resume, noMcp: values['no-mcp'], cleanupOnExit: true })
+  runtime = rt
   try {
     await runRepl(rt, ui, { initialPrompt: prompt || undefined, resumed: !!resume })
   } finally {
@@ -122,10 +210,10 @@ async function main(): Promise<number> {
 }
 
 main().then(
-  (code) => process.exit(code),
+  (code) => exitAfterFlush(code),
   (err) => {
     process.stderr.write(`tack: ${(err as Error).message}\n`)
     if (process.env.TACK_DEBUG) process.stderr.write(`${(err as Error).stack}\n`)
-    process.exit(1)
+    exitAfterFlush(1)
   },
 )

@@ -66,7 +66,11 @@ export class Transcript {
   }
 
   static load(file: string): Transcript {
-    const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean)
+    const raw = readFileSync(file, 'utf8')
+    // a crash mid-write leaves a torn last line with no newline. end it, so the next append
+    // starts a line of its own instead of fusing with the fragment (and vanishing on reload)
+    if (raw && !raw.endsWith('\n')) appendFileSync(file, '\n')
+    const lines = raw.split('\n').filter(Boolean)
     let header: TranscriptHeader | null = null
     const messages: BetaMessageParam[] = []
     for (const raw of lines) {

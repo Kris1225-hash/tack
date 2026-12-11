@@ -347,3 +347,49 @@ describe('abort and shutdown', () => {
     assert.match(text(await jobRun({ action: 'list' })), /^No jobs/)
   })
 })
+
+describe('runaway output', () => {
+  test('the spill file stops at the cap instead of filling the disk', async () => {
+    const { Capture, SPILL_CAP_BYTES } = await import('../src/tools/shell-output.ts')
+    const { mkdtempSync, statSync, readFileSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const file = join(mkdtempSync(join(tmpdir(), 'tack-cap-')), 'out.log')
+    const cap = new Capture({ spill: { kind: 'write', path: () => file }, display: (p: string) => p })
+    const line = 'x'.repeat(1023)
+    const lines = Array.from({ length: 1024 }, () => line) // 1 MB per push
+    for (let i = 0; i < SPILL_CAP_BYTES / (1024 * 1024) + 8; i++) cap.push(lines.map((l, j) => `${i}-${j}-${l}`))
+    ;(cap as unknown as { finish?: () => void }).finish?.()
+    const size = statSync(file).size
+    assert.ok(size <= SPILL_CAP_BYTES + 4096, `spill is ${size} bytes`)
+    assert.equal(cap.spillCapped, true)
+    assert.match(readFileSync(file, 'utf8').slice(-200), /log capped at 64 MB/)
+  })
+})
+
+describe('bash + checkpoint coverage', () => {
+  test("rm of a gitignored file asks (undo can't restore it); tracked files and node_modules stay local", async () => {
+    const { ShadowGitCheckpointer } = await import('../src/checkpoints.ts')
+    const { writeFileSync } = await import('node:fs')
+    const { execFileSync } = await import('node:child_process')
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'tack-cov-')))
+    execFileSync('git', ['init', '-q'], { cwd: root })
+    writeFileSync(join(root, '.gitignore'), '.env\nnode_modules/\n')
+    writeFileSync(join(root, '.env'), 'SECRET=1\n')
+    writeFileSync(join(root, 'notes.txt'), 'hi\n')
+    mkdirSync(join(root, 'node_modules', 'x'), { recursive: true })
+    writeFileSync(join(root, 'node_modules', 'x', 'i.js'), '1\n')
+    const cp = new ShadowGitCheckpointer(root, join(root, '..', `cp-${Date.now()}`))
+    await cp.init()
+    await cp.snapshot('t', 1)
+    const pm = new ProcessManager({ root, scratchDir: join(root, '..', `s-${Date.now()}`), remind: () => {}, env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: root } })
+    const [bash] = shellTools(pm)
+    const ctx = { root, cwd: root, agentId: 'main', checkpoints: cp } as never
+    const env = await bash.classify({ command: 'rm .env' }, ctx)
+    assert.equal(env.effect, 'process', JSON.stringify(env))
+    assert.match(env.reason ?? '', /undo can't restore/)
+    assert.equal((await bash.classify({ command: 'rm notes.txt' }, ctx)).effect, 'local')
+    assert.equal((await bash.classify({ command: 'rm -rf node_modules' }, ctx)).effect, 'local')
+    await pm.shutdown()
+  })
+})

@@ -410,7 +410,7 @@ class Repl implements QuestionHost {
     const s = this.#rt.stats()
     const sep = t.dim(' · ')
     const lines = [
-      t.paint('tack', { fg: 'accent', bold: true }) + sep + s.model + sep + `effort ${s.effort}` + sep + `mode ${s.permissionMode}`,
+      t.paint('tack', { fg: 'accent', bold: true }) + sep + s.model + (s.speed === 'fast' ? ' ⚡' : '') + sep + `effort ${s.effort}` + sep + `mode ${s.permissionMode}`,
       (this.#opts.resumed ? t.accent('resumed ') : '') + t.dim(`${homePath(this.#rt.root)} · session ${this.#rt.sessionId}`),
       t.dim('/help for commands · ctrl-c interrupts'),
     ]
@@ -516,10 +516,13 @@ class Repl implements QuestionHost {
       formatApproval(req, t, this.#screen.columns),
       t.dim('allow? ') + t.accent(GLYPH.prompt + ' '),
       (line) => {
-        const a = parseApprovalAnswer(line)
+        const a = parseApprovalAnswer(line, { review: !!req.reviewerAvailable })
         if (a.kind === 'details') return { done: false, say: formatDetails(req.input, t) }
-        if (a.kind === 'again') return { done: false, say: [t.dim('y allows · a allows for this session · n denies (a reason can follow) · d shows the input')] }
+        if (a.kind === 'again') return { done: false, say: [t.dim(`y allows · a allows for this session · n denies (a reason can follow) · d shows the input${req.reviewerAvailable ? ' · r lets the reviewer decide (R: from now on)' : ''}`)] }
         if (a.decision.kind === 'allow_session') this.#r.note('allowed for the rest of this session')
+        if (a.decision.kind === 'review') this.#r.note('asking the reviewer…')
+        // "yes, and also …": the yes answers the prompt, the rest goes to the agent
+        if (a.note && this.#rt.interject(a.note)) this.#r.note(`${GLYPH.sent} the rest of your answer goes to the agent at its next step`)
         return { done: true, value: a.decision }
       },
       { kind: 'deny', feedback: 'the user interrupted instead of answering.' },
@@ -764,6 +767,8 @@ class Repl implements QuestionHost {
         return this.#effort(p.args)
       case 'model':
         return this.#model(p.args)
+      case 'fast':
+        return this.#fast(p.args)
       case 'mode':
         return this.#mode(p.args)
       case 'undo': {
@@ -812,12 +817,13 @@ class Repl implements QuestionHost {
     this.#r.note(`effort → ${e} · applies from your next message; the prompt cache survives it`)
   }
 
-  #model(arg: string): void {
+  async #model(arg: string): Promise<void> {
     const t = this.#t
     const current = this.#rt.stats().model
-    if (!arg) {
-      this.#r.print(`model ${t.accent(current)} ${t.dim('· /model <id> switches (the prompt cache starts over)')}`)
-      return
+    if (!arg || arg === 'list' || arg === 'refresh') {
+      const ids = await this.#pickModel(current, arg === 'refresh')
+      if (!ids) return
+      arg = ids
     }
     if (arg === current) {
       this.#r.note(`already on ${arg}`)
@@ -828,14 +834,71 @@ class Repl implements QuestionHost {
     const off = this.#rt.on((ev) => {
       if (ev.type === 'notice' && /cache/i.test(ev.text)) warned = true
     })
+    let refused: string | null = null
     try {
-      this.#rt.setModel(arg)
+      refused = this.#rt.setModel(arg)
     } finally {
       off()
     }
-    if (!warned) this.#r.print(t.yellow(`model → ${arg} · the prompt cache starts over from here`), 'notice')
+    if (refused) {
+      this.#r.print(t.yellow(refused))
+      return
+    }
+    if (!warned) this.#r.note(`model → ${arg}. the prompt cache starts over.`)
   }
 
+  /** the numbered model picker; resolves to a model id, or null when cancelled */
+  async #pickModel(current: string, refresh: boolean): Promise<string | null> {
+    const t = this.#t
+    this.#r.note(refresh ? 'checking which models your key can use (and which run fast)…' : 'loading models…')
+    let models: Awaited<ReturnType<RuntimeHandle['models']>>
+    try {
+      models = await this.#rt.models(refresh)
+    } catch (err) {
+      this.#r.print(t.yellow(`couldn't list models: ${(err as Error).message}. /model <id> still works.`))
+      return null
+    }
+    if (!models.length) {
+      this.#r.note('no models came back for this credential')
+      return null
+    }
+    const width = Math.max(...models.map((m) => m.id.length))
+    const lines = [t.dim(`models this key can use · ● current · ⚡ fast mode available (/fast)`)]
+    models.forEach((m, i) => {
+      const cur = m.id === current
+      const ctx = m.contextWindow ? `${m.contextWindow >= 1_000_000 ? `${m.contextWindow / 1_000_000}M` : `${Math.round(m.contextWindow / 1000)}k`} ctx` : ''
+      const tags = [m.fast ? '⚡' : '', m.lifecycle === 'deprecated' ? t.yellow('deprecated') : ''].filter(Boolean).join(' ')
+      const label = cur ? t.accent(m.id.padEnd(width)) : m.id.padEnd(width)
+      lines.push(`  ${t.accent(String(i + 1).padStart(2))} ${cur ? t.accent('●') : ' '} ${label}  ${t.dim(ctx.padEnd(9))} ${tags}`)
+    })
+    lines.push(t.dim('  pick a number or type an id · enter to cancel · /model refresh re-checks fast mode'))
+    return this.#question<string | null>(
+      lines,
+      t.dim('model ') + t.accent(GLYPH.prompt + ' '),
+      (line) => {
+        const s = line.trim()
+        if (!s) return { done: true, value: null }
+        const n = Number(s)
+        if (Number.isInteger(n) && n >= 1 && n <= models.length) return { done: true, value: models[n - 1].id }
+        const hit = models.find((m) => m.id === s) ?? models.find((m) => m.id.includes(s))
+        if (hit) return { done: true, value: hit.id }
+        return { done: false, say: [t.yellow(`pick 1-${models.length} or a model id, or press enter to cancel`)] }
+      },
+      null,
+    )
+  }
+
+  #fast(arg: string): void {
+    const t = this.#t
+    const now = this.#rt.stats().speed
+    const want = arg === 'on' ? 'fast' : arg === 'off' ? 'standard' : arg ? null : now === 'fast' ? 'standard' : 'fast'
+    if (!want) {
+      this.#r.print(`fast mode is ${t.accent(now === 'fast' ? 'on' : 'off')} ${t.dim('· /fast on|off (or just /fast to toggle)')}`)
+      return
+    }
+    const refused = this.#rt.setSpeed(want)
+    if (refused) this.#r.print(t.yellow(refused))
+  }
   #mode(arg: string): void {
     const t = this.#t
     const current = this.#rt.stats().permissionMode

@@ -15,12 +15,13 @@ export interface SlashCommand {
 }
 
 export const EFFORT_LEVELS: Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
-export const PERMISSION_MODES: PermissionMode[] = ['plan', 'ask', 'auto', 'trusted', 'yolo']
+export const PERMISSION_MODES: PermissionMode[] = ['plan', 'ask', 'auto', 'review', 'trusted', 'yolo']
 
 export const MODE_HELP: Record<PermissionMode, string> = {
   plan: 'read-only; anything that would change something is blocked',
   ask: "asks before anything that isn't a read",
   auto: 'reads and workspace edits run free (checkpointed); everything else asks',
+  review: 'like auto, but a reviewer model (sonnet 5.5) answers the prompts for you, with reasons',
   trusted: 'local processes run free too; outward or destructive steps ask',
   yolo: 'nothing asks. for throwaway vms and sandboxes',
 }
@@ -28,8 +29,9 @@ export const MODE_HELP: Record<PermissionMode, string> = {
 export const COMMANDS: SlashCommand[] = [
   { name: 'help', help: 'this list', whileBusy: true },
   { name: 'effort', args: '<low|medium|high|xhigh|max>', help: 'how hard the model works. cache-safe; applies from your next message', whileBusy: true },
-  { name: 'model', args: '<id>', help: 'switch models (the prompt cache starts over)', whileBusy: true },
-  { name: 'mode', args: '<plan|ask|auto|trusted|yolo>', help: 'what runs without asking', whileBusy: true },
+  { name: 'model', args: '[id]', help: 'pick from the models your key can use, or switch to one (the prompt cache starts over)', whileBusy: true },
+  { name: 'fast', args: '[on|off]', help: 'fast mode: ~2.5x faster output at premium prices (opus 5.5, fable/mythos 5.2)', whileBusy: true },
+  { name: 'mode', args: '<plan|ask|auto|review|trusted|yolo>', help: 'what runs without asking (review: a reviewer model answers for you)', whileBusy: true },
   { name: 'undo', help: 'put files back the way they were before the last turn that changed them', whileBusy: false },
   { name: 'rewind', help: 'pick an earlier checkpoint and restore the files to it', whileBusy: false },
   { name: 'diff', help: 'files changed this session', whileBusy: true },

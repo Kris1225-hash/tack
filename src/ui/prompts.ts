@@ -7,7 +7,8 @@ import { truncate, type Theme } from './theme.ts'
 // ---------------------------------------------------------------- approvals
 
 export type ApprovalAnswer =
-  | { kind: 'decision'; decision: ApprovalDecision }
+  /** `note`: words that came after a yes ("yes, and add a test"), for the model */
+  | { kind: 'decision'; decision: ApprovalDecision; note?: string }
   /** show the full input json, then ask again */
   | { kind: 'details' }
   /** couldn't tell; ask again */
@@ -17,19 +18,31 @@ const YES = new Set(['y', 'yes', 'yep', 'yeah', 'ok', 'okay', 'sure', 'allow', '
 const SESSION = new Set(['a', 'always', 's', 'session', 'allow session', 'allow for this session', 'allow all'])
 const NO = new Set(['n', 'no', 'nope', 'nah', 'deny', 'stop'])
 const DETAILS = new Set(['d', 'details', 'detail', 'show', '?', 'more'])
+const REVIEW = new Set(['r', 'review', 'reviewer', 'sonnet', 'you decide', 'let it decide', 'let sonnet decide'])
+const REVIEW_SESSION = new Set(['rr', 'review all', 'review session', 'reviewer from now on', 'review mode'])
 
 /**
  * y = allow, a = allow for this session, n = deny, d = details. "n <reason>" (or any other
  * text) denies and passes the words to the model as feedback. empty asks again.
  */
-export function parseApprovalAnswer(input: string): ApprovalAnswer {
+export function parseApprovalAnswer(input: string, opts: { review?: boolean } = {}): ApprovalAnswer {
   const s = input.trim()
   if (!s) return { kind: 'again' }
+  // R (capital) = the reviewer decides from now on; r = just this one
+  if (opts.review && (s === 'R' || REVIEW_SESSION.has(s.toLowerCase()))) return { kind: 'decision', decision: { kind: 'review_session' } }
   const lower = s.toLowerCase().replace(/[.!]+$/, '')
+  if (REVIEW.has(lower)) return opts.review ? { kind: 'decision', decision: { kind: 'review' } } : { kind: 'again' }
   if (YES.has(lower)) return { kind: 'decision', decision: { kind: 'allow' } }
   if (SESSION.has(lower)) return { kind: 'decision', decision: { kind: 'allow_session' } }
   if (DETAILS.has(lower)) return { kind: 'details' }
   if (NO.has(lower)) return { kind: 'decision', decision: { kind: 'deny' } }
+  // "yes, go ahead" is a yes. one that takes itself back ("yes but use pnpm") stays a no with
+  // the words as feedback, like any other free text
+  const yes = /^(?:y|yes|yep|yeah|ok|okay|sure|allow|go ahead|do it)\b[\s,:;.!-]*([\s\S]*)$/i.exec(s)
+  if (yes && !/\b(?:no|not|nope|don'?t|do not|wait|stop|instead|but|except|never)\b/i.test(yes[1])) {
+    const note = yes[1].trim()
+    return { kind: 'decision', decision: { kind: 'allow' }, ...(note ? { note } : {}) }
+  }
   const m = /^(?:n|no|nope|nah|deny)\b[\s,:;.!-]*([\s\S]+)$/i.exec(s)
   const feedback = (m ? m[1] : s).trim()
   return { kind: 'decision', decision: feedback ? { kind: 'deny', feedback } : { kind: 'deny' } }
@@ -54,7 +67,9 @@ export function formatApproval(req: ApprovalRequest, t: Theme, width = 100): str
     const shown = cls.paths.slice(0, 3).map(homePath).join(', ')
     out.push('  ' + t.dim(`touches ${shown}${cls.paths.length > 3 ? ` +${cls.paths.length - 3} more` : ''}`))
   }
+  if (req.reviewerNote) out.push('  ' + t.yellow(req.reviewerNote))
   out.push(`  ${t.accent('[y]')} allow  ${t.accent('[a]')} allow for this session  ${t.accent('[n]')} deny ${t.dim('(you can type a reason)')}  ${t.accent('[d]')} details`)
+  if (req.reviewerAvailable) out.push(`  ${t.accent('[r]')} let the reviewer decide  ${t.accent('[R]')} let it decide from now on`)
   return out
 }
 

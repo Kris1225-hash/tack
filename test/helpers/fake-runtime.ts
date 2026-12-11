@@ -146,10 +146,28 @@ export class FakeRuntime implements RuntimeHandle {
     this.effort = e
   }
 
-  setModel(model: string): void {
-    if (model === this.model) return
+  setModel(model: string): string | null {
+    if (model === this.model) return null
     this.model = model
     if (this.announceModel) this.emit({ type: 'notice', agentId: 'main', level: 'info', text: `model → ${model}. the prompt cache restarts.` })
+    return null
+  }
+
+  speed: 'standard' | 'fast' = 'standard'
+  modelList = [
+    { id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5', contextWindow: 1_000_000, lifecycle: 'active', fast: true as boolean | null },
+    { id: 'claude-sonnet-5-5', displayName: 'Claude Sonnet 5.5', contextWindow: 1_000_000, lifecycle: 'active', fast: false as boolean | null },
+  ]
+
+  setSpeed(speed: 'standard' | 'fast'): string | null {
+    const m = this.modelList.find((x) => x.id === this.model)
+    if (speed === 'fast' && m && m.fast === false) return `${this.model} doesn't support fast mode`
+    this.speed = speed
+    return null
+  }
+
+  async models(): Promise<typeof this.modelList> {
+    return this.modelList
   }
 
   setPermissionMode(mode: PermissionMode): void {
@@ -177,6 +195,7 @@ export class FakeRuntime implements RuntimeHandle {
     return {
       model: this.model,
       effort: this.effort,
+      speed: this.speed,
       permissionMode: this.mode,
       turns: this.sent.length,
       costUsd: 0.1234,

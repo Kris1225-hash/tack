@@ -4,6 +4,7 @@
 //  json mode: every AgentEvent as one json line on stdout, then a final
 //             {"type":"result","text":…,"stopReason":…,"stats":…}
 // exit code 0 when the turn ended normally (end_turn), 1 otherwise.
+import { RETRY_NOTICE } from '../agent.ts'
 import type { AgentEvent, ApprovalDecision, ApprovalRequest, Question, RuntimeHandle, UIBridge } from '../types.ts'
 import { StreamingMarkdown } from './markdown.ts'
 import { Renderer, type RenderSink } from './render.ts'
@@ -55,8 +56,9 @@ export async function runHeadless(rt: RuntimeHandle, prompt: string, opts: Headl
     if (ev.type === 'turn_start') {
       finalText = ''
       resetText = false
-    } else if (ev.type === 'tool_start') {
-      // text before a tool call is narration; the answer is the text of the last round
+    } else if (ev.type === 'tool_start' || (ev.type === 'notice' && RETRY_NOTICE.test(ev.text))) {
+      // text before a tool call is narration, and text from a response that dropped mid-stream
+      // is resent in full by the retry: the answer is the text of the last round that completed
       resetText = true
     } else if (ev.type === 'text') {
       if (resetText) {
@@ -98,8 +100,11 @@ export async function runHeadless(rt: RuntimeHandle, prompt: string, opts: Headl
   if (opts.json) {
     if (error) stdout.write(JSON.stringify({ type: 'error', message: error.message }) + '\n')
     stdout.write(JSON.stringify({ type: 'result', text: finalText, stopReason, stats: rt.stats() }) + '\n')
-  } else if (error) {
-    stderr.write(`tack: ${error.message}\n`)
+  } else {
+    // piped stdout gets only the answer, so `tack -p … | other-tool` sees just that;
+    // the narration between tool calls went to stderr as it happened
+    if (!stdout.isTTY && finalText.trim()) stdout.write(finalText.replace(/\s+$/, '') + '\n')
+    if (error) stderr.write(`tack: ${error.message}\n`)
   }
   return stopReason === 'end_turn' ? 0 : 1
 }
@@ -144,6 +149,27 @@ function wireText(rt: RuntimeHandle, stdout: OutStream, stderr: OutStream): Arra
     writeOut(md.end())
     md = null
     if (outMid) writeOut('\n')
+  }
+
+  // stdout is a pipe or file: don't stream there. narration (text before a tool call) is shown
+  // on stderr when the next tool starts; the answer is written once at the end by runHeadless
+  if (!stdout.isTTY) {
+    let narration = ''
+    const flush = () => {
+      const said = narration.trim()
+      narration = ''
+      if (said) errSink.write(errTheme.dim(said.split('\n').map((l) => `  ${l}`).join('\n')) + '\n')
+    }
+    const offPipe = rt.on((ev) => {
+      if (ev.agentId === 'main' && ev.type === 'text') {
+        narration += ev.delta
+        return
+      }
+      if (ev.agentId === 'main' && (ev.type === 'tool_start' || ev.type === 'server_tool')) flush()
+      if (ev.agentId === 'main' && (ev.type === 'turn_start' || (ev.type === 'notice' && RETRY_NOTICE.test(ev.text)))) narration = ''
+      chrome.handle(ev)
+    })
+    return [offPipe, () => chrome.finish()]
   }
 
   const off = rt.on((ev) => {

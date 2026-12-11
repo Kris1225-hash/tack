@@ -1,6 +1,7 @@
 // shared helpers + filesystem/system rules for src/shellclass.ts.
+import { lstatSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import type { Effect } from '../types.ts'
 import { displayPath, isInside, resolvePath } from './paths.ts'
 import type { SimpleCommand, Word } from './shell-parse.ts'
@@ -21,6 +22,10 @@ export interface Ctx {
   venv: boolean
   /** the whole command string, for raw-text checks (sql in heredocs etc) */
   src: string
+  /** shell variables assigned literally earlier in this command (null = assigned, value unknown) */
+  vars: Map<string, string | null>
+  /** absolute paths that a downloader (curl -o, wget) wrote earlier in this command */
+  downloaded: Set<string>
   /** classify a nested command string (bash -c, eval, $(..)) */
   recurse(src: string): V
   /** classify a word list as one simple command (find -exec, xargs, wrappers) */
@@ -160,23 +165,28 @@ export type Touch = 'write' | 'remove' | 'remove-tree' | 'chmod-tree' | 'truncat
  * e.g. "rm -rf ~/foo", and starts every reason
  */
 export function touch(w: Word, x: Ctx, kind: Touch, label: string): V {
-  const abs = resolveWord(w, x)
-  if (abs === null) {
+  const lexical = resolveWord(w, x)
+  if (lexical === null) {
     if (kind === 'remove-tree') return v('destructive', `${label} deletes a path that isn't known until it runs`)
     return v('process', `${label} touches a path that isn't known until it runs`)
   }
+  // judge where the write really lands: a symlink inside the workspace can point anywhere.
+  // removing a path removes the link itself, so its last component isn't followed
+  const follow = !(kind === 'remove' || kind === 'remove-tree') || /\/$/.test(w.text)
+  const abs = lexical.endsWith(ITEM) ? join(realOf(dirname(lexical), true), ITEM) : realOf(lexical, follow)
   const clean = abs.endsWith(ITEM) ? dirname(abs) : abs
+  const root = realOf(x.root)
   if (HARMLESS_DEV.test(clean)) return v('read')
   if (DISK_DEV.test(clean)) return v('destructive', `${label} writes straight to a disk device`)
   const home = homedir()
-  if (!isInside(x.root, clean)) {
+  if (!isInside(root, clean)) {
     switch (kind) {
       case 'remove-tree':
         return v('destructive', `${label} deletes outside the workspace`, [clean])
       case 'truncate':
         return v('destructive', `${label} truncates a file outside the workspace`, [clean])
       case 'chmod-tree':
-        if (clean === '/' || clean === home || clean === dirname(home)) return v('destructive', `${label} changes permissions across ${displayPath(x.root, clean)}`, [clean])
+        if (clean === '/' || clean === home || clean === dirname(home)) return v('destructive', `${label} changes permissions across ${displayPath(root, clean)}`, [clean])
         return v('process', `${label} changes permissions outside the workspace`, [clean])
       case 'remove':
         return v('process', `${label} deletes outside the workspace`, [clean])
@@ -185,10 +195,44 @@ export function touch(w: Word, x: Ctx, kind: Touch, label: string): V {
     }
   }
   if (kind === 'remove-tree' && !abs.endsWith(ITEM)) {
-    if (clean === x.root) return v('destructive', `${label} deletes the whole workspace`, [clean])
-    if (basename(clean) === '.git') return v('destructive', `${label} deletes git history, which checkpoints don't cover`, [clean])
+    if (clean === root) return v('destructive', `${label} deletes the whole workspace`, [clean])
+    if (basename(clean).toLowerCase() === '.git') return v('destructive', `${label} deletes git history, which checkpoints don't cover`, [clean])
+  }
+  // the repo's own metadata (hooks, config, refs) isn't in any snapshot; a hook written here runs on the next commit
+  if (kind === 'write' || kind === 'truncate') {
+    // a hard link to a file elsewhere: writing it changes that file too, and restoring re-creates only this name
+    try {
+      const st = lstatSync(clean)
+      if (st.isFile() && st.nlink > 1) return v('process', `${label} writes a file with other hard links (possibly outside the workspace)`, [clean])
+    } catch {
+      /* new file */
+    }
+  }
+  const inGit = relative(root, clean).split(sep).some((seg) => seg.toLowerCase() === '.git')
+  if (inGit && !((kind === 'remove' || kind === 'remove-tree') && /\.lock$/.test(clean))) {
+    return v('process', `${label} changes .git internals (hooks, config, refs), which checkpoints don't cover`, [clean])
   }
   return v('local', `${label} changes files in the workspace`, [clean])
+}
+
+/** abs with symlinks resolved as far as the path exists (the rest appended as is) */
+export function realOf(abs: string, followLast = true): string {
+  if (!followLast) {
+    const parent = dirname(abs)
+    return parent === abs ? abs : join(realOf(parent, true), basename(abs))
+  }
+  const tail: string[] = []
+  let cur = abs
+  for (;;) {
+    try {
+      return join(realpathSync(cur), ...tail)
+    } catch {
+      const parent = dirname(cur)
+      if (parent === cur) return abs
+      tail.unshift(basename(cur))
+      cur = parent
+    }
+  }
 }
 
 /** an item somewhere under `dir` (what xargs / find -exec hand to a command) */
@@ -326,10 +370,46 @@ export const sed: Rule = (c, x) => {
   const inPlace = c.args.some((a) => !a.quoted && (/^-[a-zA-Z]*i/.test(a.text) && !a.text.startsWith('--') || a.text.startsWith('--in-place') || a.text === '-I'))
   const hasE = c.args.some((a) => a.text === '-e' || a.text === '-f' || a.text.startsWith('--expression') || a.text.startsWith('--file'))
   const pos = positionals(c.args, ['-e', '-f', '--expression', '--file', '-l'])
-  const script = hasE ? (optValue(c.args, ['-e'], ['--expression'])?.text ?? '') : (pos[0]?.text ?? '')
+  // every -e script counts, not just the first
+  const scripts: string[] = []
+  if (hasE) {
+    for (let i = 0; i < c.args.length; i++) {
+      const t = c.args[i].text
+      if (t === '-e' || t === '--expression') scripts.push(c.args[++i]?.text ?? '')
+      else if (t.startsWith('--expression=')) scripts.push(t.slice(13))
+      else if (/^-e./.test(t) && !c.args[i].quoted) scripts.push(t.slice(2))
+    }
+  }
+  const script = hasE ? scripts.join('\n') : (pos[0]?.text ?? '')
   const files = hasE ? pos : pos.slice(1)
   let out = v('read')
-  if (/(^|[;\n}])\s*w\s+\S|\/[gpIi0-9]*w\s+\S|(^|[;\n])\s*e(\s|;|$)/.test(script)) out = v('local', `the sed script writes a file or runs a command`)
+  // commands may follow an address (`1,5w out`, `$w f`, `/re/w f`); `s///w f` writes, `s///e` and `e cmd` run commands (gnu sed)
+  const addr = String.raw`(?:(?:\d+|\$|/(?:\\.|[^/\\])*/[IM]*)(?:\s*,\s*(?:\d+|\$|/(?:\\.|[^/\\])*/[IM]*|[+~]\d+))?|\d+~\d+)?\s*!?\s*`
+  const writeCmd = new RegExp(String.raw`(?:^|[;\n{}])\s*${addr}[wW]\s*(\S[^\n;}]*)`, 'g')
+  const execCmd = new RegExp(String.raw`(?:^|[;\n{}])\s*${addr}e(?:\s+([^\n;}]*)|(?=[;\n}]|$))`, 'g')
+  const sCmd = /(?:^|[;\n{}]|\s)s(.)((?:\\.|(?!\1)[^\\])*)\1((?:\\.|(?!\1)[^\\])*)\1([gpIiMme0-9]*)(?:([wW])\s*(\S[^\n;}]*))?/g
+  const targets: string[] = []
+  const commands: string[] = []
+  let runs = false
+  for (const m of script.matchAll(writeCmd)) targets.push(m[1].trim())
+  for (const m of script.matchAll(execCmd)) {
+    runs = true
+    if (m[1]?.trim()) commands.push(m[1].trim())
+  }
+  for (const m of script.matchAll(sCmd)) {
+    // s///e runs the pattern space after the substitution: the replacement is the best guess at the command
+    if (m[4].includes('e')) {
+      runs = true
+      if (m[3].trim()) commands.push(m[3].replace(/\\(.)/g, '$1'))
+    }
+    if (m[5] && m[6]) targets.push(m[6].trim())
+  }
+  if (runs) out = max(out, v('local', `the sed script runs commands (gnu sed e)`))
+  for (const cmd of commands) out = max(out, x.recurse(cmd))
+  for (const t of targets) {
+    if (t === '/dev/stdout' || t === '/dev/stderr') continue
+    out = max(out, touch({ text: t, dynamic: /[$`]/.test(t), quoted: false, raw: t }, x, 'write', `sed w ${t}`))
+  }
   if (inPlace) {
     if (!files.length) return max(out, v('local', `${render(c)} edits files in place`))
     for (const f of files) out = max(out, touch(f, x, 'write', render(c, f)))
@@ -341,7 +421,17 @@ export const awk: Rule = (c, x) => {
   if (c.args.some((a) => a.text === '-f' || a.text.startsWith('--file'))) return v('local', `${render(c)} runs an awk program file`)
   const pos = positionals(c.args, ['-v', '-F', '--assign', '--field-separator', '-i', '--include'])
   const prog = pos[0]?.text ?? ''
-  if (/\bsystem\s*\(|\b(print|printf)\b[^;}]*?(>|\|)|\|\s*getline|"\s*\|&/.test(prog)) return v('local', `the awk program writes files or runs commands`)
+  if (/\bsystem\s*\(|\b(print|printf)\b[^;}]*?(>|\|)|\|\s*getline|"\s*\|&/.test(prog)) {
+    let out = v('local', `the awk program writes files or runs commands`)
+    // literal output files: print > "/path"
+    for (const m of prog.matchAll(/\b(?:print|printf)\b[^;}]*?>>?\s*"([^"]+)"/g)) out = max(out, touch(word(m[1]), x, 'write', `awk print > "${m[1]}"`))
+    // commands it runs: system("cmd"), print | "cmd", "cmd" | getline
+    for (const m of prog.matchAll(/\bsystem\s*\(\s*"((?:[^"\\]|\\.)*)"|\|\s*"((?:[^"\\]|\\.)*)"|"((?:[^"\\]|\\.)*)"\s*\|/g)) {
+      const cmd = m[1] ?? m[2] ?? m[3] ?? ''
+      if (cmd.trim()) out = max(out, x.recurse(cmd))
+    }
+    return out
+  }
   if (c.args.some((a, i) => (a.text === '-i' && c.args[i + 1]?.text === 'inplace') || a.text === '-iinplace')) {
     let out = v('read')
     for (const f of pos.slice(1)) out = max(out, touch(f, x, 'write', render(c, f)))

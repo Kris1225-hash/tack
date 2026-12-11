@@ -25,11 +25,14 @@ interface ModelCaps {
   compaction: boolean
   taskBudget: boolean
   price: { in: number; out: number; cacheRead: number; cacheWrite: number } // $ per MTok
+  /** fast mode (`speed: "fast"`), GA on these without a beta */
+  fast?: boolean
+  fastPrice?: { in: number; out: number }
 }
 
 const CAPS: Array<[RegExp, ModelCaps]> = [
-  [/^claude-opus-5-5/, { window: 1_000_000, fallbacks: true, systemMessages: true, displayUpdates: true, compaction: true, taskBudget: true, price: { in: 4, out: 20, cacheRead: 0.2, cacheWrite: 5 } }],
-  [/^claude-(fable|mythos)-5-2/, { window: 1_000_000, fallbacks: true, systemMessages: true, displayUpdates: true, compaction: true, taskBudget: true, price: { in: 8, out: 40, cacheRead: 0.2, cacheWrite: 10 } }],
+  [/^claude-opus-5-5/, { window: 1_000_000, fallbacks: true, systemMessages: true, displayUpdates: true, compaction: true, taskBudget: true, price: { in: 4, out: 20, cacheRead: 0.2, cacheWrite: 5 }, fast: true, fastPrice: { in: 8, out: 40 } }],
+  [/^claude-(fable|mythos)-5-2/, { window: 1_000_000, fallbacks: true, systemMessages: true, displayUpdates: true, compaction: true, taskBudget: true, price: { in: 8, out: 40, cacheRead: 0.2, cacheWrite: 10 }, fast: true, fastPrice: { in: 16, out: 80 } }],
   [/^claude-(fable|mythos)-5-1/, { window: 1_000_000, fallbacks: true, systemMessages: true, displayUpdates: true, compaction: true, taskBudget: true, price: { in: 10, out: 50, cacheRead: 0.25, cacheWrite: 12.5 } }],
   [/^claude-sonnet-5-5/, { window: 1_000_000, fallbacks: true, systemMessages: true, displayUpdates: true, compaction: true, taskBudget: true, price: { in: 2, out: 10, cacheRead: 0.1, cacheWrite: 2.5 } }],
   [/^claude-haiku-5-5/, { window: 1_000_000, fallbacks: false, systemMessages: true, displayUpdates: false, compaction: true, taskBudget: true, price: { in: 0.1, out: 0.5, cacheRead: 0.01, cacheWrite: 0.125 } }],
@@ -66,9 +69,16 @@ export function costOf(model: string, u: BetaUsage): number {
   } else {
     parts.push({ in: u.input_tokens, out: u.output_tokens, read: u.cache_read_input_tokens ?? 0, ...split(u.cache_creation_input_tokens ?? 0, u.cache_creation as CacheCreation) })
   }
+  // fast mode bills the same token classes at the fast rate (every class scales by the same factor)
+  const fastScale = (m: string) => {
+    const c = caps(m)
+    return (u as { speed?: string }).speed === 'fast' && c.fastPrice ? c.fastPrice.in / c.price.in : 1
+  }
   let usd = 0
   for (const part of parts) {
-    const pp = part.model ? caps(part.model).price : p
+    const base = part.model ? caps(part.model).price : p
+    const k = fastScale(part.model ?? model)
+    const pp = { in: base.in * k, out: base.out * k, cacheRead: base.cacheRead * k, cacheWrite: base.cacheWrite * k }
     usd += (part.in * pp.in + part.out * pp.out + part.read * pp.cacheRead + part.write * pp.cacheWrite + part.write1h * pp.in * 2) / 1e6
   }
   usd += (u.server_tool_use?.web_search_requests ?? 0) * WEB_SEARCH_USD
@@ -168,6 +178,7 @@ export function buildRequest(r: RequestInput): { params: StreamParams; betas: st
   }
 
   if (r.container) params.container = r.container
+  if (r.config.speed === 'fast' && c.fast && !r.isSubagent) params.speed = 'fast'
 
   if (r.previousMessageId) params.diagnostics = { previous_message_id: r.previousMessageId }
 

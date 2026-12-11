@@ -70,6 +70,8 @@ export type PermissionMode =
   | 'trusted'
   /** nothing asks. for throwaway vms and sandboxes */
   | 'yolo'
+  /** like auto, but whatever would ask goes to a reviewer model (sonnet 5.5) instead of you */
+  | 'review'
 
 export type Verdict = 'allow' | 'ask' | 'deny'
 
@@ -80,6 +82,10 @@ export interface ApprovalRequest {
   /** raw tool input for "show details" */
   input: unknown
   agentId: string
+  /** a reviewer model is configured, so the ui can offer "let it decide" */
+  reviewerAvailable?: boolean
+  /** set when the reviewer already looked and couldn't decide, or the human was brought back in */
+  reviewerNote?: string
 }
 
 /** decides allow/ask/deny for one classified call (src/policy.ts) */
@@ -96,6 +102,10 @@ export type ApprovalDecision =
   /** allow and remember for this session (matching by tool + a rule key the policy picks) */
   | { kind: 'allow_session' }
   | { kind: 'deny'; feedback?: string }
+  /** let the reviewer model decide this call */
+  | { kind: 'review' }
+  /** let the reviewer model decide this and every later call (switches to review mode) */
+  | { kind: 'review_session' }
 
 // ---------------------------------------------------------------- tools
 
@@ -294,6 +304,13 @@ export interface TackConfig {
   shellRules: { allow: string[]; ask: string[]; deny: string[] }
   /** also load ~/.claude/CLAUDE.md as user instructions (it's where many people keep theirs) */
   includeGlobalInstructions: boolean
+  /** the model that reviews calls in review mode (or when you hand one to it) */
+  reviewerModel: string
+  reviewerEffort: Effort
+  /** 'fast' = fast mode (opus 5.5, fable/mythos 5.2): ~2.5x output speed at premium prices */
+  speed: 'standard' | 'fast'
+  /** workspaces whose .tack/config.json may start mcp servers and add allow rules */
+  trustedProjects: string[]
   /** where sessions, memories and checkpoints live */
   dataDir: string
 }
@@ -324,6 +341,8 @@ export type AgentEvent =
   | { type: 'usage'; agentId: string; usage: BetaUsage; costUsd: number; contextTokens: number; contextWindow: number }
   | { type: 'notice'; agentId: string; level: 'info' | 'warn' | 'error'; text: string }
   | { type: 'plan'; agentId: string; items: PlanItem[] }
+  /** the reviewer model ruled on a call */
+  | { type: 'review'; agentId: string; id: string; tool: string; summary: string; decision: 'allow' | 'deny' | 'undecided'; risk: string; reason: string; model: string; ms: number }
   /** send_to_user: show this verbatim, right now */
   | { type: 'message_to_user'; agentId: string; text: string }
   | { type: 'compacted'; agentId: string }
@@ -334,6 +353,7 @@ export type AgentEvent =
 export interface SessionStats {
   model: string
   effort: Effort
+  speed: 'standard' | 'fast'
   permissionMode: PermissionMode
   turns: number
   costUsd: number
@@ -361,8 +381,12 @@ export interface RuntimeHandle {
   interrupt(): void
   /** cache-safe: appended as a per-message effort change, not a top-level edit */
   setEffort(e: Effort): void
-  /** resets the prompt cache; thinking from the old model is dropped server-side */
-  setModel(model: string): void
+  /** resets the prompt cache; thinking from the old model is dropped server-side. returns an error string if refused */
+  setModel(model: string): string | null
+  /** fast mode on/off (resets the prompt cache). returns an error string if the model can't do it */
+  setSpeed(speed: 'standard' | 'fast'): string | null
+  /** models this credential can use, with fast-mode support (cached ~24h; refresh re-probes) */
+  models(refresh?: boolean): Promise<Array<{ id: string; displayName: string; contextWindow: number | null; lifecycle: string; fast: boolean | null }>>
   setPermissionMode(mode: PermissionMode): void
   /** restore the workspace to how it was before the last turn that changed files */
   undo(): Promise<RestoreResult | null>

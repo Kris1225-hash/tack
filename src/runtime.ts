@@ -2,11 +2,14 @@
 // its subagents. the ui only ever talks to the RuntimeHandle this returns.
 import Anthropic from '@anthropic-ai/sdk'
 import { execFileSync } from 'node:child_process'
+import { constants as osConstants } from 'node:os'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { Agent } from './agent.ts'
 import { loadConfig } from './config.ts'
+import { discoverModels, sortModels } from './models.ts'
+import { CommandReviewer } from './reviewer.ts'
 import { ShadowGitCheckpointer } from './checkpoints.ts'
 import { connectMcp } from './mcp.ts'
 import { PermissionPolicy } from './policy.ts'
@@ -46,6 +49,12 @@ export interface RuntimeOptions {
   client?: Anthropic
   /** nobody is watching (headless): nudge the model on when it stops with open todos */
   autonomous?: boolean
+  /**
+   * own the process's lifetime (the cli): SIGTERM/SIGHUP close the session cleanly, and any
+   * other exit (crash, process.exit) still stops background jobs and terminals. without this,
+   * jobs (own process groups) and the tmux server outlive tack
+   */
+  cleanupOnExit?: boolean
 }
 
 export function workspaceRoot(cwd: string): string {
@@ -115,15 +124,18 @@ const WORK_EXCLUDED = new Set(['delegate', 'ask_user', 'send_to_user', 'memory']
 export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle> {
   const cwd = realpathSync(opts.cwd)
   const root = workspaceRoot(cwd)
-  const config = loadConfig(root, opts.overrides)
+  const configWarnings: string[] = []
+  const config = loadConfig(root, opts.overrides, configWarnings)
   // generous retries: a short overload shouldn't end a long turn (or orphan its jobs)
   const client = opts.client ?? new Anthropic({ maxRetries: 8 })
+  const reviewer = new CommandReviewer({ client, model: config.reviewerModel, effort: config.reviewerEffort })
   const listeners = new Set<(ev: AgentEvent) => void>()
-  // events emitted before the ui subscribes (startup notices) are held, not lost
+  // events from before the first turn (startup notices) are held and replayed to every
+  // subscriber, not only the first one (headless subscribes several: answer, chrome, json)
   let early: AgentEvent[] | null = []
   const emit = (ev: AgentEvent) => {
-    if (early) early.push(ev)
-    else for (const l of listeners) l(ev)
+    early?.push(ev)
+    for (const l of listeners) l(ev)
   }
 
   // ---- session identity + storage
@@ -135,6 +147,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
     if (!hit) throw new Error(opts.resume === 'latest' ? `no sessions to resume in ${root}` : `no session matching "${opts.resume}" in ${root}`)
     transcript = Transcript.load(hit.file)
     sessionId = transcript.header.sessionId
+    answerDangling(transcript)
   } else {
     sessionId = newSessionId()
   }
@@ -167,6 +180,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
   // ---- tools
   const mcp = opts.noMcp || Object.keys(config.mcpServers).length === 0 ? null : await connectMcp(config.mcpServers, { root })
   for (const e of mcp?.errors ?? []) emit({ type: 'notice', agentId: 'main', level: 'warn', text: e })
+  for (const w of configWarnings) emit({ type: 'notice', agentId: 'main', level: 'warn', text: w })
   const specs: ToolSpec[] = [
     ...fsTools(),
     ...shellTools(procs),
@@ -180,7 +194,14 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
   ]
 
   // ---- subagents
+  // a resumed session numbers on from its earlier subagents: their ids are in the history, and
+  // their transcripts must not get a different agent's turns appended to them
   let subCount = 0
+  try {
+    for (const f of readdirSync(join(sessionsDir(config, root), sessionId))) subCount = Math.max(subCount, Number(/^sub-(\d+)\.jsonl$/.exec(f)?.[1] ?? 0))
+  } catch {
+    /* no subagents yet */
+  }
   let subCost = 0
   const children = new Map<string, { agent: Agent; file: string; costSeen: number }>()
   const subagents: SubagentRunner = {
@@ -227,6 +248,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
           sessionId,
           scratchDir,
           emit,
+          reviewer,
           isSubagent: true,
           maxRounds: kind === 'explore' ? 40 : 80,
         })
@@ -242,6 +264,8 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
         const brief = first ? `${buildPreamble({ root, cwd, scratchDir, includeGlobal: false })}\n\n<task>\n${task}\n</task>` : task
         const before = { rounds: child.rounds, tools: child.toolCalls }
         const { stopReason, text } = await child.runTurn(brief)
+        // job events that landed during its final request would be stranded in a finished agent
+        for (const note of child.takeReminders()) mainAgent?.remind(`(from ${child.id}'s background job) ${note}`)
         subCost += child.totals.costUsd - entry.costSeen
         const usageUsd = child.totals.costUsd - entry.costSeen
         entry.costSeen = child.totals.costUsd
@@ -286,7 +310,8 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
     id: 'main',
     client,
     config,
-    model: transcript.header.model === config.model || !opts.resume ? config.model : transcript.header.model,
+    // a resumed session keeps its model unless one was asked for explicitly (-m)
+    model: opts.resume && !opts.overrides?.model ? transcript.header.model : config.model,
     baseEffort: config.effort,
     transcript,
     tools: specs,
@@ -301,12 +326,30 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
     scratchDir,
     emit,
     autonomous: opts.autonomous,
+    reviewer,
   })
   mainAgent = agent
   const restored = (what: string, r: RestoreResult) => {
     const files = [...r.restored, ...r.removed]
     agent.remind(`the user restored the workspace ${what}. ${files.length ? `files changed by the restore: ${files.slice(0, 40).join(', ')}${files.length > 40 ? ` (+${files.length - 40} more)` : ''}.` : 'no files changed.'} re-read anything you were relying on.`)
     return r
+  }
+
+  let current: Promise<unknown> | null = null
+  let closing: Promise<void> | null = null
+  const onSignal = (sig: NodeJS.Signals) => {
+    void handle.close().finally(() => process.exit(128 + (osConstants.signals[sig] ?? 1)))
+  }
+  // last resort, synchronous: the process is going away right now
+  const onExit = () => {
+    procs.killAllSync()
+    if (terms && terms.ids().length) {
+      try {
+        execFileSync('tmux', ['-L', terms.socket, 'kill-server'], { stdio: 'ignore', timeout: 2000 })
+      } catch {
+        /* not running */
+      }
+    }
   }
 
   let sessionStart: string | null = null
@@ -322,14 +365,11 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
     },
     on(listener) {
       listeners.add(listener)
-      if (early) {
-        const held = early
-        early = null
-        for (const ev of held) listener(ev)
-      }
+      for (const ev of early ?? []) listener(ev)
       return () => listeners.delete(listener)
     },
     async send(text, images) {
+      early = null
       const content: Anthropic.Beta.Messages.BetaContentBlockParam[] = []
       for (const img of images ?? []) {
         const { readFileSync } = await import('node:fs')
@@ -341,12 +381,23 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
         content.unshift({ type: 'text', text: buildPreamble({ root, cwd, scratchDir, includeGlobal: config.includeGlobalInstructions }) })
       }
       content.push({ type: 'text', text })
-      await agent.runTurn(content.length === 1 ? text : content)
+      const turn = agent.runTurn(content.length === 1 ? text : content)
+      current = turn
+      try {
+        await turn
+      } finally {
+        if (current === turn) current = null
+      }
     },
     interject: (text) => agent.interject(text),
     interrupt: () => agent.interrupt(),
     setEffort: (e: Effort) => agent.setEffort(e),
     setModel: (m: string) => agent.setModel(m),
+    setSpeed: (sp: 'standard' | 'fast') => agent.setSpeed(sp),
+    async models(refresh?: boolean) {
+      const cat = await discoverModels(client, { cacheFile: join(config.dataDir, 'models.json'), refresh })
+      return sortModels(cat.models)
+    },
     setPermissionMode(mode: PermissionMode) {
       config.permissionMode = mode
     },
@@ -366,6 +417,7 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
       return {
         model: agent.model,
         effort: agent.effort,
+        speed: config.speed,
         permissionMode: config.permissionMode,
         turns: t.turns,
         costUsd: t.costUsd + subCost,
@@ -378,12 +430,45 @@ export async function createRuntime(opts: RuntimeOptions): Promise<RuntimeHandle
       }
     },
     plan: (): PlanItem[] => agent.plan,
-    async close() {
-      agent.interrupt()
-      await procs.shutdown().catch(() => {})
-      await terms?.shutdown().catch(() => {})
-      await mcp?.close().catch(() => {})
+    close() {
+      closing ??= (async () => {
+        agent.interrupt()
+        // let an interrupted turn answer its tool calls, so the transcript on disk stays valid
+        if (current) await Promise.race([current.catch(() => {}), new Promise((r) => setTimeout(r, 3000).unref())])
+        await procs.shutdown().catch(() => {})
+        await terms?.shutdown().catch(() => {})
+        await mcp?.close().catch(() => {})
+        process.off('SIGTERM', onSignal)
+        process.off('SIGHUP', onSignal)
+      })()
+      return closing
     },
   }
+  if (opts.cleanupOnExit) {
+    process.once('SIGTERM', onSignal)
+    process.once('SIGHUP', onSignal)
+    process.on('exit', onExit)
+  }
   return handle
+}
+
+/**
+ * tack died mid tool round last time (killed, crashed, terminal closed): history ends with
+ * tool_use blocks nobody answered, which the api rejects on every request from now on.
+ * answer them (appending is all history allows) so the session can go on.
+ */
+function answerDangling(transcript: Transcript): void {
+  const last = transcript.last()
+  if (!last || last.role !== 'assistant' || !Array.isArray(last.content)) return
+  const ids = last.content.filter((b) => b.type === 'tool_use').map((b) => (b as { id: string }).id)
+  if (!ids.length) return
+  transcript.append({
+    role: 'user',
+    content: ids.map((id) => ({
+      type: 'tool_result' as const,
+      tool_use_id: id,
+      is_error: true,
+      content: 'tack exited before this call finished (or before it started), so there is no result. it may or may not have taken effect: check before relying on it or running it again.',
+    })),
+  })
 }

@@ -5,12 +5,86 @@
 // and the user can attach to watch or take over at any time.
 import { execFile, execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
+import { unlink } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-import { classifyCommand } from '../shellclass.ts'
+import { classifyCode, classifyCommand, commandUnits } from '../shellclass.ts'
 import { displayPath, isInside, resolvePath } from './paths.ts'
 import type { Classification, Effect, ToolContext, ToolResult, ToolSpec } from '../types.ts'
 
-const SHELLS = new Set(['bash', 'zsh', 'sh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', 'nu', 'pwsh', 'xonsh'])
+const SHELLS = new Set(['bash', 'zsh', 'sh', 'fish', 'dash', 'ksh', 'tcsh', 'csh', 'nu', 'pwsh', 'xonsh', 'mksh', 'ash', 'elvish', 'nushell'])
+/** programs that hand the terminal to a shell of their own */
+const SHELL_HOSTS = new Set(['script', 'tmux', 'screen', 'byobu', 'zellij', 'nix-shell', 'su', 'login', 'newgrp', 'sg'])
+/** language repls: what's typed is code, judged like `python3 -c` */
+const REPL = /^(python[\d.]*|ipython\d*|node|nodejs|bun|deno|ruby|irb|pry|perl|re\.pl|php|lua|luajit|ghci|R|julia|scala|clojure|lein|iex|erl|ocaml|utop|swift|jshell|psql|mysql|sqlite3|redis-cli|mongosh)$/i // macOS reports the framework python as "Python"
+/** keys that submit the current line in a shell (C-o is bash's operate-and-get-next) */
+const RUN_KEYS = new Set(['Enter', 'C-m', 'C-j', 'C-o', 'KPEnter', '\r', '\n'])
+/** keys that empty the line */
+const CLEAR_KEYS = new Set(['C-c', 'C-u', 'C-g'])
+
+/**
+ * does this start command end up in an interactive shell? `bash`, `/bin/zsh -l`, but also
+ * `env bash`, `exec zsh`, `bash -c 'exec bash'`, `script -q /dev/null`, python's pty.spawn
+ */
+export function launchesShell(command: string): string | null {
+  if (/\bpty\.spawn\b|\bos\.exec[lv]p?e?\s*\(\s*['"][^'"]*\b(ba|z|fi|da|k)?sh['"]/.test(command)) return 'a shell (pty.spawn)'
+  let units: string[]
+  try {
+    units = commandUnits(command)
+  } catch {
+    units = [command]
+  }
+  for (const u of units) {
+    const w = u.split(/\s+/).filter(Boolean)
+    const prog = basename(w[0] ?? '')
+    if (/^\$\{?SHELL\}?$/.test(w[0] ?? '')) return '$SHELL'
+    if (SHELLS.has(prog) && w.slice(1).every((a) => a.startsWith('-') && !/^-[a-zA-Z]*c[a-zA-Z]*$/.test(a))) return prog
+    if (SHELL_HOSTS.has(prog)) return prog
+    if (['poetry', 'pipenv', 'hatch', 'pdm', 'nix'].includes(prog) && ['shell', 'develop'].includes(w[1] ?? '')) return `${prog} ${w[1]}`
+  }
+  return null
+}
+
+interface LineState {
+  /** text typed since the last submit */
+  line: string
+  /** the line was edited in ways that can't be followed from here (history, completion, cursor moves) */
+  unknown: boolean
+}
+
+/**
+ * replay text + keys against a shell's line editor: which lines get submitted, and what's left.
+ * only plain typing and backspace are followed; anything that recalls or rewrites the line
+ * (up/down, ctrl-r, tab completion, cursor moves, escape/meta, control characters) makes the
+ * line unknown until it is submitted or cleared
+ */
+export function replayLine(state: LineState, text: string, keys: string[]): { submitted: LineState[]; after: LineState } {
+  const submitted: LineState[] = []
+  let cur: LineState = { ...state }
+  const submit = () => {
+    submitted.push(cur)
+    cur = { line: '', unknown: false }
+  }
+  for (const ch of text) {
+    if (ch === '\r' || ch === '\n') submit()
+    else if (ch === '\x7f' || ch === '\b') cur.line = cur.line.slice(0, -1)
+    else if (ch === '\x03' || ch === '\x15') cur = { line: '', unknown: false }
+    else if (ch === '\x0f' || ch === '\x0a' || ch === '\x0d') submit()
+    else if (ch < ' ' || ch === '\x1b') cur.unknown = true
+    else cur.line += ch
+  }
+  for (const k of keys) {
+    if (RUN_KEYS.has(k)) submit()
+    else if (CLEAR_KEYS.has(k)) cur = { line: '', unknown: false }
+    else if (k === 'BSpace' || k === 'C-h') cur.line = cur.line.slice(0, -1)
+    else if (k === 'Space') cur.line += ' '
+    else if (k.length === 1 && k >= ' ') cur.line += k
+    else cur.unknown = true
+  }
+  return { submitted, after: cur }
+}
+
+/** history expansion and re-run builtins run a command that isn't in the typed text */
+const HISTORY = /(^|[^\\'])!(!|-?\d|[A-Za-z_?#$])|(^|[;&|(\s])(fc|r|history\s+-s)(\s|$)|\^[^^\s]+\^/
 const MAX_SESSIONS = 6
 
 /** model-friendly key names -> tmux key names */
@@ -49,8 +123,10 @@ interface Term {
   shell: boolean
   /** effect of starting it; keys to a non-shell app inherit this */
   effect: Effect
-  /** what's been typed into a shell since the last enter (for classification) */
+  /** what's been typed since the last enter (for classification) */
   line: string
+  /** the pending line was recalled or edited in a way that can't be followed */
+  lineUnknown: boolean
   started: number
   lastScreen: string
 }
@@ -171,7 +247,9 @@ export class TerminalManager {
 
   constructor(opts: { root: string; sessionId: string; scratchDir: string }) {
     this.#root = opts.root
-    this.socket = `tack-${opts.sessionId}`.replace(/[^\w.-]/g, '_')
+    // per process, not per session: a resumed session after a crash must not collide with the
+    // dead process's tmux server ("duplicate session: t1")
+    this.socket = `tack-${opts.sessionId}-${process.pid}`.replace(/[^\w.-]/g, '_')
     mkdirSync(opts.scratchDir, { recursive: true })
     this.#conf = join(opts.scratchDir, 'tmux.conf')
     writeFileSync(
@@ -210,12 +288,21 @@ export class TerminalManager {
   }
 
   classifyStart(command: string, cwd: string): { shell: boolean; cls: Classification } {
-    const first = command.trim().split(/\s+/)
-    const prog = basename(first[0] ?? '')
-    const shell = SHELLS.has(prog) && first.slice(1).every((a) => a.startsWith('-') && a !== '-c')
-    if (shell) return { shell, cls: { effect: 'local', reason: `opens an interactive ${prog}; what you type into it is checked like bash` } }
+    const sh = launchesShell(command)
     const cls = classifyCommand(command, { root: this.#root, cwd })
-    return { shell, cls }
+    if (sh && (cls.effect === 'read' || cls.effect === 'local')) {
+      return { shell: true, cls: { effect: 'local', reason: `opens an interactive ${sh}; what you type into it is checked like bash` } }
+    }
+    return { shell: !!sh, cls }
+  }
+
+  /** the program in the terminal's foreground right now (what keys actually go to), '' if unknown */
+  async foreground(id: string): Promise<string> {
+    try {
+      return (await this.#tmux(['display', '-p', '-t', id, '#{pane_current_command}'])).trim()
+    } catch {
+      return ''
+    }
   }
 
   async start(command: string, cwd: string, cols: number, rows: number): Promise<Term> {
@@ -224,7 +311,7 @@ export class TerminalManager {
     const { shell, cls } = this.classifyStart(command, cwd)
     await this.#tmux(['new-session', '-d', '-s', id, '-x', String(cols), '-y', String(rows), '-c', cwd, '-e', 'TACK_TERM=1', command])
     this.#started = true
-    const t: Term = { id, command, cwd, cols, rows, shell, effect: cls.effect, line: '', started: Date.now(), lastScreen: '' }
+    const t: Term = { id, command, cwd, cols, rows, shell, effect: cls.effect, line: '', lineUnknown: false, started: Date.now(), lastScreen: '' }
     this.#terms.set(id, t)
     return t
   }
@@ -279,7 +366,12 @@ export class TerminalManager {
 
   async shutdown(): Promise<void> {
     this.#terms.clear()
-    if (this.#started) await this.#tmux(['kill-server']).catch(() => {})
+    if (this.#started) {
+      // tmux leaves its socket file behind after kill-server; ask where it is first, then tidy up
+      const sock = (await this.#tmux(['display', '-p', '#{socket_path}']).catch(() => '')).trim()
+      await this.#tmux(['kill-server']).catch(() => {})
+      if (sock && basename(sock) === this.socket) await unlink(sock).catch(() => {})
+    }
     this.#started = false
   }
 }
@@ -369,7 +461,7 @@ Screens come back as numbered rows; highlighted text (reverse video, background 
       return `term ${i.action}${i.id ? ` ${i.id}` : ''}`
     },
 
-    classify(i, ctx): Classification {
+    async classify(i, ctx): Promise<Classification> {
       if (i.action === 'snapshot' || i.action === 'wait' || i.action === 'list') return { effect: 'read' }
       if (i.action === 'kill') return { effect: 'local', reason: `stops terminal ${i.id}` }
       if (i.action === 'start') {
@@ -379,14 +471,34 @@ Screens come back as numbered rows; highlighted text (reverse video, background 
       // send
       const t = i.id ? tm.get(i.id) : undefined
       if (!t) return { effect: 'read' } // run() reports the bad id
-      if (!t.shell) return { effect: t.effect === 'read' ? 'local' : t.effect, reason: `keys to ${t.command}` }
+      const inherited: Classification = { effect: t.effect === 'read' ? 'local' : t.effect, reason: `keys to ${t.command}` }
+      // judge by what's in the foreground now, not by what was started: a tui can drop to a shell, a shell can start python
+      const fg = basename((await tm.foreground(t.id)).replace(/^-/, ''))
+      const shell = fg ? SHELLS.has(fg) : t.shell
+      const repl = fg ? REPL.test(fg) : false
+      if (!shell && !repl) return inherited
       const keys = (i.keys ?? []).map((k) => tmuxKey(k) ?? k)
-      const runs = keys.includes('Enter') || keys.includes('C-m') || keys.includes('C-j') || (i.text ?? '').includes('\n')
-      if (!runs) return { effect: 'read', reason: 'typing without running anything' }
-      const line = (t.line + (i.text ?? '')).split('\n').filter((l) => l.trim()).join('\n')
+      // ctrl-x ctrl-e (or esc v in vi mode) hands the line to $EDITOR and runs it when the editor exits,
+      // with no enter for us to see; escape sequences can also recall history
+      if (shell && (keys.some((k) => k === 'C-x' || k === 'Escape' || /^M-/.test(k)) || /[\x18\x1b]/.test(i.text ?? ''))) {
+        return { effect: 'process', reason: `sends editing keys to the shell in terminal ${t.id} (ctrl-x / escape / alt), which can run the line without an enter` }
+      }
+      const { submitted } = replayLine({ line: t.line, unknown: t.lineUnknown }, i.text ?? '', keys)
+      if (!submitted.length) return { effect: 'read', reason: 'typing without running anything' }
+      if (shell && submitted.some((l) => l.unknown)) {
+        return { effect: 'process', reason: `runs a line in terminal ${t.id} that the shell recalled or completed (history, tab, cursor keys), so it can't be checked first` }
+      }
+      const line = submitted.map((l) => l.line).filter((l) => l.trim()).join('\n')
       if (!line.trim()) return { effect: 'read' }
+      const shown = line.length > 80 ? line.slice(0, 77) + '…' : line
+      if (repl && !shell) {
+        const cls = classifyCode(line, { root: ctx.root, cwd: t.cwd })
+        const effect = cls.effect === 'local' && inherited.effect !== 'local' ? inherited.effect : cls.effect
+        return { ...cls, effect, reason: `runs in the ${fg} repl in terminal ${t.id}: ${shown}${cls.reason ? ` (${cls.reason})` : ''}` }
+      }
+      if (HISTORY.test(line)) return { effect: 'process', reason: `runs a command from shell history in terminal ${t.id} (${shown}), which can't be checked first` }
       const cls = classifyCommand(line, { root: ctx.root, cwd: t.cwd })
-      return { ...cls, reason: `runs in terminal ${t.id}: ${line.length > 80 ? line.slice(0, 77) + '…' : line}${cls.reason ? ` (${cls.reason})` : ''}` }
+      return { ...cls, reason: `runs in terminal ${t.id}: ${shown}${cls.reason ? ` (${cls.reason})` : ''}` }
     },
 
     async run(i, ctx: ToolContext): Promise<ToolResult> {
@@ -429,11 +541,10 @@ Screens come back as numbered rows; highlighted text (reverse video, background 
             if (before?.dead) return err(`terminal ${t.id} has exited (status ${before.exitStatus}).`, `read its last screen with snapshot, or start a new one.`)
             await tm.sendText(t.id, i.text ?? '')
             await tm.sendKeys(t.id, keys)
-            // track the shell's pending line so the next enter is classified with all of it
-            if (t.shell) {
-              t.line += i.text ?? ''
-              if (keys.some((k) => ['Enter', 'C-m', 'C-j', 'C-c', 'C-u'].includes(k)) || (i.text ?? '').includes('\n')) t.line = ''
-            }
+            // track the pending line so the next enter is classified with all of it
+            const { after } = replayLine({ line: t.line, unknown: t.lineUnknown }, i.text ?? '', keys)
+            t.line = after.line
+            t.lineUnknown = after.unknown
             const s = await tm.settle(t.id, i.quiet_ms ?? 300, 5000, ctx.signal)
             const changed = s.text !== (before?.text ?? '')
             t.lastScreen = s.text

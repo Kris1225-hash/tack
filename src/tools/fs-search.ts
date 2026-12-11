@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import type { ToolContext, ToolResult, ToolSpec } from '../types.ts'
 import { displayPath } from './paths.ts'
-import { backendOn, canonicalPath, clipLine, decodeText, fail, plural, runProcess, shortInputPath, stripAnsi, suggestSimilar } from './fs-util.ts'
+import { backendOn, canonicalPath, clipLine, decodeText, fail, plural, runProcess, shortInputPath, stripAnsi, suggestSimilar, credentialRead } from './fs-util.ts'
 import type { FsToolOptions } from './fs-util.ts'
 import { globToRegExp, listFiles, noiseGlobs, staticPrefix } from './fs-walk.ts'
 
@@ -228,7 +228,7 @@ export function grepTool(opts: FsToolOptions): ToolSpec<GrepInput> {
       required: ['pattern'],
       additionalProperties: false,
     },
-    classify: () => ({ effect: 'read' }),
+    classify: (input, ctx) => credentialRead(input.path, ctx, true),
     summarize: (i) => `grep ${JSON.stringify(i.pattern)}${i.path ? ` in ${shortInputPath(i.path)}` : ''}${i.glob ? ` (${i.glob})` : ''}`,
     run: (input, ctx) => runGrep(input, ctx, opts),
   }

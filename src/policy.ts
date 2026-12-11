@@ -15,6 +15,7 @@
 // asking: deny/ask rules match loosely, allow rules match strictly.
 import { homedir } from 'node:os'
 import { isAbsolute, resolve } from 'node:path'
+import { commandUnits } from './shellclass.ts'
 import { isInside } from './tools/paths.ts'
 import type { Classification, Effect, PermissionMode, Policy, Verdict } from './types.ts'
 
@@ -34,6 +35,8 @@ const BASE: Record<PermissionMode, Record<Effect, Verdict>> = {
   plan: { read: 'allow', local: 'deny', process: 'deny', outward: 'deny', destructive: 'deny' },
   ask: { read: 'allow', local: 'ask', process: 'ask', outward: 'ask', destructive: 'ask' },
   auto: { read: 'allow', local: 'allow', process: 'ask', outward: 'ask', destructive: 'ask' },
+  // review mode: same table as auto; the agent hands each 'ask' to the reviewer model instead of the human
+  review: { read: 'allow', local: 'allow', process: 'ask', outward: 'ask', destructive: 'ask' },
   trusted: { read: 'allow', local: 'allow', process: 'allow', outward: 'ask', destructive: 'ask' },
   yolo: { read: 'allow', local: 'allow', process: 'allow', outward: 'allow', destructive: 'allow' },
 }
@@ -61,13 +64,20 @@ interface ShellFacts {
   whole: string
   /** every simple command, including those inside $(...) and backticks */
   units: string[]
+  /** the same commands as bash will run them (quotes removed, paths/wrappers/git options peeled), for deny/ask rules */
+  canonical: string[]
 }
+
+const RANK: Record<Effect, number> = { read: 0, local: 1, process: 2, outward: 3, destructive: 4 }
 
 export class PermissionPolicy implements Policy {
   readonly root: string
   #rules: Record<'allow' | 'ask' | 'deny', Rule[]>
-  /** display key -> true. keys look like `bash: git push` or `mcp__github__create_issue (outward)` */
-  #remembered = new Set<string>()
+  /**
+   * display key -> the strongest effect the user approved under it. keys look like `bash: git push`
+   * or `mcp__github__create_issue (outward)`. approving a `process` call never covers an `outward` one
+   */
+  #remembered = new Map<string, Effect>()
 
   constructor(root: string, rules: ShellRules) {
     this.root = root
@@ -118,7 +128,7 @@ export class PermissionPolicy implements Policy {
     }
     if (verdict === 'ask' && !risky) {
       const keys = this.#keys(tool, effect, shell)
-      if (keys.length && keys.every((k) => this.#remembered.has(k))) {
+      if (keys.length && keys.every((k) => this.#remembered.has(k) && RANK[this.#remembered.get(k)!] >= RANK[effect])) {
         verdict = 'allow'
         reason = `allowed for this session (${keys.join(', ')})`
       }
@@ -131,12 +141,15 @@ export class PermissionPolicy implements Policy {
     if (!isEffect(cls?.effect) || cls.effect === 'destructive') return
     const shell = this.#shellFacts(tool, input)
     if (shell && shell.units.some((u) => looksDestructive(u, this.root))) return
-    for (const k of this.#keys(tool, cls.effect, shell)) this.#remembered.add(k)
+    for (const k of this.#keys(tool, cls.effect, shell)) {
+      const had = this.#remembered.get(k)
+      if (!had || RANK[cls.effect] > RANK[had]) this.#remembered.set(k, cls.effect)
+    }
   }
 
   /** what "allow for this session" has covered so far, for the ui */
   remembered(): string[] {
-    return [...this.#remembered]
+    return [...this.#remembered.keys()]
   }
 
   /** forget session approvals (e.g. /permissions reset) */
@@ -150,7 +163,13 @@ export class PermissionPolicy implements Policy {
     if (!SHELL_TOOLS.has(tool)) return null
     const command = (input as { command?: unknown } | null)?.command
     if (typeof command !== 'string' || !command.trim()) return null
-    return { whole: normalizeSpace(command), units: shellUnits(command) }
+    let canonical: string[] = []
+    try {
+      canonical = commandUnits(command).map(normalizeSpace)
+    } catch {
+      /* the text forms still apply */
+    }
+    return { whole: normalizeSpace(command), units: shellUnits(command), canonical }
   }
 
   /** first deny/ask rule that matches anything in the call: the whole command or any unit, raw or unwrapped */
@@ -178,6 +197,10 @@ export class PermissionPolicy implements Policy {
         out.add(v)
         out.add(this.#rel(v))
       }
+    }
+    for (const u of shell.canonical) {
+      out.add(u)
+      out.add(this.#rel(u))
     }
     out.delete('')
     return [...out]
@@ -217,7 +240,13 @@ export class PermissionPolicy implements Policy {
     for (const unit of shell.units) {
       const w = words(unit)
       if (!w.length || NAVIGATION.has(w[0])) continue
-      keys.add(`${tool}: ${w.slice(0, 2).join(' ')}`)
+      // `curl -X POST url`: a flag in second place says little, so the key runs on to the next two plain words
+      let n = 2
+      if (w[1]?.startsWith('-')) {
+        let plain = 0
+        for (n = 1; n < w.length && n < 5 && plain < 2; n++) if (!w[n].startsWith('-')) plain++
+      }
+      keys.add(`${tool}: ${w.slice(0, n).join(' ')}`)
     }
     if (!keys.size) keys.add(`${tool}: ${shell.whole}`)
     return [...keys]

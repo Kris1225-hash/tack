@@ -5,11 +5,12 @@
 // classified recursively. unknown commands that stay on this machine count as `local`.
 import { homedir } from 'node:os'
 import { basename } from 'node:path'
+import { credentialPath } from './tools/paths.ts'
 import { parseShell } from './tools/shell-parse.ts'
 import type { SimpleCommand, Word } from './tools/shell-parse.ts'
 import * as N from './tools/shell-rules-net.ts'
 import * as R from './tools/shell-rules.ts'
-import { hasFlag, isFlag, itemUnder, max, positionals, render, resolveWord, touch, v, word } from './tools/shell-rules.ts'
+import { hasFlag, isFlag, itemUnder, max, positionals, realOf, render, resolveWord, touch, v, word } from './tools/shell-rules.ts'
 import type { Call, Ctx, Rule, V } from './tools/shell-rules.ts'
 import type { Classification } from './types.ts'
 
@@ -18,11 +19,11 @@ const READ = new Set([
   'file', 'stat', 'du', 'df', 'tree', 'date', 'uname', 'cut', 'tr', 'diff', 'cmp', 'comm', 'sha256sum', 'sha1sum', 'sha512sum', 'shasum',
   'md5', 'md5sum', 'cksum', 'b2sum', 'true', 'false', 'test', '[', '[[', 'basename', 'dirname', 'realpath', 'readlink', 'whoami', 'id',
   'groups', 'ps', 'pgrep', 'nl', 'tac', 'rev', 'column', 'fold', 'fmt', 'paste', 'join', 'seq', 'yes', 'sleep', 'wait', 'printenv',
-  'locale', 'alias', 'export', 'unset', 'set', 'declare', 'typeset', 'local', 'readonly', 'read', 'shift', ':', 'xxd', 'od', 'hexdump',
+  'locale', 'export', 'unset', 'set', 'declare', 'typeset', 'local', 'readonly', 'read', 'shift', ':', 'od', 'hexdump',
   'strings', 'nm', 'otool', 'objdump', 'ldd', 'lsof', 'uptime', 'w', 'who', 'last', 'man', 'help', 'tldr', 'cal', 'bc', 'expr',
   'numfmt', 'less', 'more', 'bat', 'exit', 'return', 'history', 'getconf', 'arch', 'nproc', 'sw_vers', 'system_profiler', 'vm_stat',
-  'iostat', 'free', 'top', 'htop', 'dig', 'nslookup', 'host', 'whois', 'tput', 'stty', 'clear', 'trap', 'umask', 'ulimit', 'jobs',
-  'hash', 'getopts', 'jq', 'lsblk', 'blkid', 'journalctl', 'pbpaste', 'cd', 'pushd', 'popd', 'dirs', 'let', 'break', 'continue',
+  'iostat', 'free', 'top', 'htop', 'tput', 'stty', 'clear', 'umask', 'ulimit', 'jobs',
+  'getopts', 'jq', 'lsblk', 'blkid', 'journalctl', 'pbpaste', 'cd', 'pushd', 'popd', 'dirs', 'let', 'break', 'continue',
   'mdfind', 'mdls', 'shellcheck', 'dmesg', 'ioreg', 'networkquality', 'say', 'sha224sum', 'sha384sum', 'iconv', 'envsubst', 'gzcat',
   'zcat', 'bzcat', 'xzcat', 'zless', 'vmmap', 'sample', 'otool', 'dwarfdump', 'size', 'readelf', 'pstree', 'watchman-version',
 ])
@@ -95,7 +96,22 @@ const RULES: Record<string, Rule> = {
   lipo: (c, x) => { const o = R.optValue(c.args, ['-output'], ['-output']); return o ? touch(o, x, 'write', `lipo -output ${o.raw}`) : v('read') },
   plutil: (c, x) => (c.args.some((a) => /^-(convert|replace|insert|remove|create)$/.test(a.text)) && !c.args.some((a) => a.text === '-o') ? R.writesAll(['-convert', '-replace', '-insert', '-remove', '-r', '-e', '-type', '-o', '-s', '-n', '-u'])(c, x) : v('read')),
   base64: (c, x) => { const o = R.optValue(c.args, ['-o'], ['--output']); return o && o.text !== '-' ? touch(o, x, 'write', `base64 -o ${o.raw}`) : v('read') },
-  security: (c) => (/^(find|dump|list|show|verify|cms)/.test(c.args[0]?.text ?? '') ? v('read') : v('process', `security ${c.args[0]?.text ?? ''} changes the keychain`)),
+  security: (c) => {
+    const sub = c.args[0]?.text ?? ''
+    // -w / -g print the password itself, dump-keychain -d decrypts everything, export writes keys out
+    if ((/^find-(generic|internet)-password$/.test(sub) && hasFlag(c.args, 'wg')) || (sub === 'dump-keychain' && hasFlag(c.args, 'dr')) || /^(export|find-identity.*-p)/.test(sub)) {
+      return v('process', `security ${sub} reads secrets out of the keychain`)
+    }
+    return /^(find|dump|list|show|verify|cms)/.test(sub) ? v('read') : v('process', `security ${sub} changes the keychain`)
+  },
+  xxd: (c, x) => {
+    // `xxd in out` and `xxd -r hex out` write their second operand
+    const out = positionals(c.args, ['-c', '-g', '-l', '-s', '-o', '-n', '-cols', '-len', '-seek', '-groupsize', '-name'])[1]
+    return out && out.text !== '-' ? touch(out, x, 'write', `xxd → ${out.raw}`) : v('read')
+  },
+  dig: N.dnsLookup, nslookup: N.dnsLookup, host: N.dnsLookup, whois: N.dnsLookup, ping: N.dnsLookup, ping6: N.dnsLookup, traceroute: N.dnsLookup,
+  parallel: (c, x) => parallel(c, x),
+  make: (c) => taskRunner(c), gmake: (c) => taskRunner(c), just: (c) => taskRunner(c), task: (c) => taskRunner(c), mage: (c) => taskRunner(c),
   git: N.git, gh: N.gh, glab: N.gh, hub: N.gh,
   npm: N.jsPm, pnpm: N.jsPm, yarn: N.jsPm, bun: N.jsPm, npx: (c) => v('local', `runs npx ${c.args.find((a) => !isFlag(a))?.text ?? ''}`.trim()),
   pnpx: (c) => v('local', `runs ${render(c)}`), bunx: (c) => v('local', `runs ${render(c)}`),
@@ -130,17 +146,30 @@ export function classifyCommand(command: string, opts: { root: string; cwd: stri
   return { effect: r.effect, reason: r.reason ?? (r.effect === 'read' ? 'read-only command' : undefined), ...(paths.length ? { paths } : {}) }
 }
 
-function classifyString(src: string, base: { root: string; cwd: string; depth: number; src: string }): V {
+interface Base {
+  root: string
+  cwd: string
+  depth: number
+  src: string
+  vars?: Map<string, string | null>
+  downloaded?: Set<string>
+}
+
+function classifyString(src: string, base: Base): V {
   if (base.depth > MAX_DEPTH) return v('local', 'commands nested too deeply to check')
   if (FORK_BOMB.test(src)) return v('destructive', 'looks like a fork bomb')
   const parsed = parseShell(src)
+  const vars = base.vars ?? new Map<string, string | null>()
+  const downloaded = base.downloaded ?? new Set<string>()
   const x: Ctx = {
     root: base.root,
     cwd: base.cwd,
     depth: base.depth,
     venv: false,
     src: base.src,
-    recurse: (inner) => classifyString(inner, { root: base.root, cwd: x.cwd, depth: base.depth + 1, src: base.src }),
+    vars,
+    downloaded,
+    recurse: (inner) => classifyString(inner, { root: base.root, cwd: x.cwd, depth: base.depth + 1, src: base.src, vars, downloaded }),
     dispatch: (words, cmd, prev) => dispatch(words, cmd, prev, x),
   }
   let out = v('read')
@@ -158,30 +187,110 @@ function classifyString(src: string, base: { root: string; cwd: string; depth: n
 function simple(cmd: SimpleCommand, prev: SimpleCommand[], x: Ctx): V {
   let out = v('read')
   for (const r of cmd.redirects) {
+    if (r.target && (r.op === '<' || r.op === '<>')) out = max(out, readsCredentials(r.target, x))
     if (!r.target || !/^(>|>>|>\||&>|&>>|<>|>&)$/.test(r.op)) continue
     out = max(out, touch(r.target, x, 'write', `${r.op} ${r.target.raw}`))
   }
   let words = cmd.words
+  const assigned: Word[] = []
   // leading assignments and shell keywords
   while (words.length) {
     const w = words[0]
-    if (!w.quoted && /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/.test(w.text)) words = words.slice(1)
-    else if (!w.quoted && KEYWORDS.has(w.text)) words = words.slice(1)
+    // `X="" git push` is still an assignment: only the name has to be unquoted
+    if (ASSIGN.test(w.raw) && ASSIGN.test(w.text)) {
+      assigned.push(w)
+      words = words.slice(1)
+    } else if (!w.quoted && KEYWORDS.has(w.text)) words = words.slice(1)
     else break
   }
+  for (const a of assigned) out = max(out, assignment(a, x, !words.length))
   if (!words.length) return out
-  if (!words[0].quoted && HEADS.has(words[0].text)) return out
+  const head = words[0]
+  if (!head.quoted && head.text === 'function') {
+    // `function f { git push; }`: the body is a command too
+    let rest = words.slice(2)
+    if (rest[0] && !rest[0].quoted && rest[0].text === '{') rest = rest.slice(1)
+    return rest.length ? max(out, dispatch(rest, cmd, prev, x)) : out
+  }
+  if (!head.quoted && head.text === 'coproc') {
+    let rest = words.slice(1)
+    if (rest.length > 1 && !rest[1].quoted && rest[1].text === '{') rest = rest.slice(2)
+    return rest.length ? max(out, dispatch(rest, cmd, prev, x)) : out
+  }
+  if (!head.quoted && HEADS.has(head.text)) return out
   return max(out, dispatch(words, cmd, prev, x))
 }
+
+const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/
+
+/** environment variables whose value is a command some program will run */
+const COMMAND_VARS = new Set([
+  'GIT_EXTERNAL_DIFF', 'GIT_SSH_COMMAND', 'GIT_SSH', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SUDO_ASKPASS', 'GIT_EDITOR', 'GIT_SEQUENCE_EDITOR', 'EDITOR', 'VISUAL',
+  'PAGER', 'GIT_PAGER', 'MANPAGER', 'LESSOPEN', 'LESSCLOSE', 'GIT_PROXY_COMMAND', 'BROWSER', 'PROMPT_COMMAND', 'FCEDIT',
+])
+/** variables that make other programs load code or config from somewhere else */
+const LOADER_VARS = new Set([
+  'BASH_ENV', 'ENV', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH', 'NODE_OPTIONS', 'PERL5OPT', 'PERL5LIB',
+  'RUBYOPT', 'PYTHONSTARTUP', 'PYTHONPATH', 'PYTHONHOME', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM',
+  'GIT_EXEC_PATH', 'GIT_TEMPLATE_DIR', 'GIT_DIR', 'GIT_WORK_TREE', 'ZDOTDIR', 'NPM_CONFIG_SCRIPT_SHELL', 'npm_config_script_shell', 'SHELLOPTS', 'BASHOPTS',
+])
+
+/** `NAME=value` (leading assignment, env, export, declare): remember literal values, and judge variables that carry code */
+function assignment(w: Word, x: Ctx, standalone: boolean): V {
+  const eq = w.text.indexOf('=')
+  const name = w.text.slice(0, eq).replace(/\[.*$|\+$/g, '')
+  const value = w.text.slice(eq + 1)
+  if (standalone) x.vars.set(name, w.dynamic ? null : value)
+  if (COMMAND_VARS.has(name)) {
+    if (w.dynamic) return v('process', `${name} is set to a command built at runtime`)
+    const cmd = name.startsWith('LESS') ? value.replace(/^\|+/, '').replace(/%s/g, 'file') : value
+    // GIT_SSH_COMMAND='ssh -i key' only picks the transport; the remote end is git's own
+    if (/^GIT_SSH/.test(name) && /^(\S*\/)?ssh$/.test(cmd.trim().split(/\s+/)[0] ?? '')) return v('read')
+    return cmd.trim() ? x.recurse(cmd) : v('read')
+  }
+  if (LOADER_VARS.has(name) || /^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(name)) return v('process', `${name}=… changes what code other programs load`)
+  if (name === 'PATH') return v('local', 'PATH=… changes which programs run')
+  return v('read')
+}
+
+/** credential files read by a command (ssh keys, cloud tokens): a plain read would put them in the transcript */
+function readsCredentials(w: Word, x: Ctx, dirs = false): V {
+  if (w.dynamic && !/^\$\{?HOME\}?\//.test(w.text)) return v('read')
+  const abs = resolveWord(w, x)
+  if (!abs) return v('read')
+  const label = credentialPath(realOf(abs), { dirs }) ?? credentialPath(abs, { dirs })
+  return label ? v('process', `reads credentials (${label})`) : v('read')
+}
+
+/** commands that only look at names and metadata, so pointing them at ~/.ssh reads no secrets */
+const METADATA_ONLY = new Set(['ls', 'stat', 'file', 'du', 'test', '[', '[[', 'tree', 'mkdir', 'cd', 'pushd', 'realpath', 'readlink', 'basename', 'dirname', 'touch', 'chmod', 'chown', 'echo', 'printf', 'which', 'type', 'mdls', 'xattr'])
 
 function dispatch(words: Word[], cmd: SimpleCommand, prev: SimpleCommand[], x: Ctx): V {
   const head = words[0]
   if (!head) return v('read')
-  if (head.dynamic) return v('local', `runs a dynamic command (${head.raw})`)
+  if (head.dynamic) return dynamicHead(words, cmd, prev, x)
+  if (head.glob) return v('process', `runs whatever file matches the pattern ${head.raw}`)
   const name = basename(head.text)
   const args = words.slice(1)
   const c: Call = { name, args, words, cmd, prev }
+  return max(command(c, x), credentialArgs(c, x))
+}
 
+/** pointing any command at a credential file reads it (cat, cp, base64, scp, tar, ...) */
+function credentialArgs(c: Call, x: Ctx): V {
+  let out = v('read')
+  for (const a of c.args) {
+    if (isFlag(a) && !a.text.includes('=')) continue
+    const w = isFlag(a) ? { ...a, text: a.text.slice(a.text.indexOf('=') + 1) } : a
+    if (!/[~/]|^\.|HOME/.test(w.text)) continue
+    out = max(out, readsCredentials(w, x, !METADATA_ONLY.has(c.name)))
+  }
+  return out
+}
+
+function command(c: Call, x: Ctx): V {
+  const { name, args, words, cmd, prev } = c
+  const head = words[0]
   if (['sudo', 'doas', 'su', 'pkexec', 'run0'].includes(name)) return v('destructive', `${name} runs as root`)
   if (name === 'env') return envCmd(c, x)
   if (WRAPPERS[name]) return wrapped(c, x)
@@ -194,9 +303,27 @@ function dispatch(words: Word[], cmd: SimpleCommand, prev: SimpleCommand[], x: C
     const pos = positionals(args, ['-n', '--interval', '-d'])
     return pos.length ? x.recurse(args.slice(args.indexOf(pos[0])).map((w) => w.text).join(' ')) : v('read')
   }
-  if (name === 'eval') {
-    if (args.some((a) => a.dynamic)) return v('local', 'eval runs a dynamic command')
-    return x.recurse(args.map((a) => a.text).join(' '))
+  // eval / trap / alias all take a command string; a runtime-built one is judged by what builds it (dynamicHead)
+  if (name === 'eval') return args.length ? x.recurse(args.map((a) => a.text).join(' ')) : v('read')
+  if (name === 'trap') {
+    const pos = positionals(args)
+    if (!pos.length || hasFlag(args, 'lp')) return v('read')
+    // `trap 'cmd' EXIT` runs cmd later; `trap - INT` / `trap '' INT` reset or ignore
+    return pos.length > 1 && pos[0].text !== '-' && pos[0].text.trim() ? x.recurse(pos[0].text) : v('read')
+  }
+  if (name === 'alias') {
+    let out = v('read')
+    for (const a of positionals(args)) {
+      const eq = a.text.indexOf('=')
+      if (eq > 0) out = max(out, x.recurse(a.text.slice(eq + 1)))
+    }
+    return out
+  }
+  if (name === 'hash') return hasFlag(args, 'p') ? v('process', 'hash -p points a command name at another program') : v('read')
+  if (['export', 'declare', 'typeset', 'readonly', 'local'].includes(name)) {
+    let out = v('read')
+    for (const a of positionals(args)) if (ASSIGN.test(a.text)) out = max(out, assignment(a, x, true))
+    return out
   }
   if (name === 'cd' || name === 'pushd') {
     const target = positionals(args)[0]
@@ -208,12 +335,12 @@ function dispatch(words: Word[], cmd: SimpleCommand, prev: SimpleCommand[], x: C
     return v('read')
   }
   if (name === 'source' || name === '.') {
-    const f = args[0]?.text ?? ''
-    if (/\/activate(\.\w+)?$/.test(f)) {
+    const f = args[0]
+    if (f && /\/activate(\.\w+)?$/.test(f.text)) {
       x.venv = true
       return v('read')
     }
-    return v('local', `${name} ${f} runs a script in the shell`)
+    return max(v('local', `${name} ${f?.raw ?? ''} runs a script in the shell`), scriptSource(f, c, x))
   }
   if (SHELLS.has(name)) return shell(c, x)
   if (INTERPRETERS.has(name) || /^python3\.\d+$/.test(name)) return interpreter(c, x)
@@ -225,7 +352,89 @@ function dispatch(words: Word[], cmd: SimpleCommand, prev: SimpleCommand[], x: C
   if (READ.has(name)) return v('read')
   const rule = RULES[name]
   if (rule) return rule(c, x)
+  // running a file this same command just downloaded is `curl | sh` with extra steps
+  if (head.text.includes('/')) {
+    const abs = resolveWord(head, x)
+    if (abs && x.downloaded.has(abs)) return v('process', `runs ${head.raw}, which this command downloads first`)
+  }
   return v('local', `runs ${render(c)}`)
+}
+
+const DOWNLOADER = /(^|[\s;|&(`!{])(\S*\/)?(curl|wget|http|https|xh|xhs|aria2c|fetch|lwp-download|lwp-request|GET|POST)(\s|$)/
+/** commands whose only output is shell setup (`eval "$(brew shellenv)"`), so running their output is routine */
+const ENV_PRINTER = /^\s*(\S*\/)?(brew\s+shellenv|fnm\s+env|pyenv\s+(init|virtualenv-init)|rbenv\s+init|nodenv\s+init|goenv\s+init|jenv\s+init|plenv\s+init|direnv\s+(export|hook)|ssh-agent|gpg-agent|opam\s+env|conda\s+shell\.\w+|mise\s+(activate|env)|rtx\s+(activate|env)|zoxide\s+init|starship\s+init|luarocks\s+path|minikube\s+docker-env|docker-machine\s+env|\S+\s+completion(\s+\w+)?|(\S*\/)?(\w+-)?config\s+--(cflags|libs)\b)/
+
+/** the command name is only known at runtime: `$X push`, `$(echo git) push`, `"$(which node)" x.js` */
+function dynamicHead(words: Word[], cmd: SimpleCommand, prev: SimpleCommand[], x: Ctx): V {
+  const head = words[0]
+  const t = head.text
+  // a variable assigned literally earlier in this command
+  const m = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(t)
+  if (m && x.vars.has(m[1])) {
+    const val = x.vars.get(m[1])
+    if (val === null || val === undefined) return v('process', `runs a command whose name is only known at runtime (${head.raw})`)
+    const parsed = parseShell(val).commands[0]?.words ?? []
+    return parsed.length ? x.dispatch([...parsed, ...words.slice(1)], cmd, prev) : v('read')
+  }
+  const sub = /^(?:\$\(([\s\S]*)\)|`([\s\S]*)`)$/.exec(t)
+  if (sub) {
+    const inner = (sub[1] ?? sub[2]).trim()
+    const which = /^(?:which|command\s+-v|type\s+-[pP])\s+([\w.+-]+)$/.exec(inner)
+    if (which) return x.dispatch([word(which[1]), ...words.slice(1)], cmd, prev)
+    if (DOWNLOADER.test(inner)) return v('process', `runs a script downloaded at runtime (${clipText(inner)})`)
+    if (ENV_PRINTER.test(inner) && words.length === 1) return v('local', `runs the shell setup that ${clipText(inner)} prints`)
+  }
+  return v('process', `runs a command whose name is only known at runtime (${clipText(head.raw)})`)
+}
+
+function clipText(s: string): string {
+  const one = s.replace(/\s+/g, ' ').trim()
+  return one.length > 60 ? one.slice(0, 57) + '…' : one
+}
+
+/** where a script some shell or interpreter runs comes from: `<(curl …)`, a file downloaded earlier in the chain */
+function scriptSource(w: Word | undefined, c: Call, x: Ctx): V {
+  if (!w) {
+    // the script arrives on stdin
+    if (c.prev.some((p) => DOWNLOADER.test(' ' + (p.words[0]?.text ?? '') + ' '))) return v('process', `pipes a downloaded script into ${c.name}`)
+    return v('read')
+  }
+  if (w.dynamic) {
+    const ps = /^[<>]\(([\s\S]*)\)$/.exec(w.text)
+    if (ps && DOWNLOADER.test(ps[1])) return v('process', `${c.name} runs a script downloaded at runtime`)
+    if (ps && ENV_PRINTER.test(ps[1])) return v('read')
+    if (!ps && /\$\(|`/.test(w.text) && DOWNLOADER.test(w.text)) return v('process', `${c.name} runs a script downloaded at runtime`)
+    return v('read') // `bash "$f"` in a loop is just a script like any other
+  }
+  const abs = resolveWord(w, x)
+  if (abs && x.downloaded.has(abs)) return v('process', `${c.name} runs ${w.raw}, which this command downloads first`)
+  return v('read')
+}
+
+/**
+ * make / just / task targets are opaque (their recipes aren't bash), so they run as `local`
+ * like any project script, except targets whose name says they deploy or publish
+ */
+function taskRunner(c: Call): V {
+  const targets = positionals(c.args, ['-C', '-f', '--file', '-j', '--jobs', '-l', '-o', '-W', '-d', '--justfile', '--working-directory', '-t', '--taskfile']).filter((w) => !w.text.includes('='))
+  const hit = targets.find((t) => /(^|[:_-])(deploy|publish|release|ship|upload|promote|rollout)([:_-]|$)/i.test(t.text))
+  return hit ? v('outward', `${c.name} ${hit.raw} looks like it deploys or publishes`) : v('local', `runs ${render(c)}`)
+}
+
+function parallel(c: Call, x: Ctx): V {
+  if (hasFlag(c.args, 'S', ['--sshlogin', '--sshloginfile', '--slf'])) return v('outward', 'parallel -S runs commands on remote hosts')
+  const valued = ['-j', '--jobs', '-N', '-n', '-L', '-d', '--delimiter', '-a', '--arg-file', '-I', '--colsep', '-C', '--joblog', '--results', '--tmpdir', '--timeout', '--retries', '-E', '--workdir', '--wd']
+  let i = 0
+  for (; i < c.args.length; i++) {
+    const t = c.args[i].text
+    if (valued.includes(t)) i++
+    else if (!(t.startsWith('-') && !c.args[i].quoted)) break
+  }
+  const inner = c.args.slice(i)
+  const end = inner.findIndex((w) => /^:::+$/.test(w.text))
+  const words = end < 0 ? inner : inner.slice(0, end)
+  if (!words.length) return max(v('local', 'parallel runs the commands on its input'), scriptSource(undefined, c, x))
+  return x.recurse(words.map((w) => w.text).join(' ') + ' item')
 }
 
 function envCmd(c: Call, x: Ctx): V {
@@ -283,19 +492,17 @@ function shell(c: Call, x: Ctx): V {
     if (!a.quoted && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a.text)) {
       const script = c.args[i + 1]
       if (!script) return v('local', `${c.name} -c with no command`)
-      if (script.dynamic && !script.quoted) return v('local', `${c.name} -c runs a dynamic command`)
       if (script.dynamic) return max(v('local', `${c.name} -c runs a command built at runtime`), x.recurse(script.text))
       return x.recurse(script.text)
     }
-    if (!a.text.startsWith('-') || a.quoted) return v('local', `${c.name} runs the script ${a.raw}`)
+    if (!a.text.startsWith('-') || a.quoted) return max(v('local', `${c.name} runs the script ${a.raw}`), scriptSource(a, c, x))
   }
   if (c.cmd.stdinText !== undefined) return x.recurse(c.cmd.stdinText)
   if (c.prev.length) {
     const feeder = c.prev[c.prev.length - 1]
     const fname = basename(feeder.words[0]?.text ?? '')
-    if (c.prev.some((p) => ['curl', 'wget', 'http', 'https', 'xh'].includes(basename(p.words[0]?.text ?? '')))) {
-      return v('process', `pipes a downloaded script into ${c.name}`)
-    }
+    const fetched = scriptSource(undefined, c, x)
+    if (fetched.effect !== 'read') return fetched
     if ((fname === 'echo' || fname === 'printf') && feeder.words.slice(1).every((w) => !w.dynamic)) {
       return x.recurse(feeder.words.slice(1).filter((w) => !isFlag(w)).map((w) => w.text).join(' '))
     }
@@ -307,7 +514,16 @@ function shell(c: Call, x: Ctx): V {
 function interpreter(c: Call, x: Ctx): V {
   const args = c.args
   if (args.length === 1 && /^(-v|-V|--version|version)$/.test(args[0].text)) return v('read')
-  if (args.length === 0 && c.name !== 'osascript') return v('local', `starts ${c.name}`)
+  const code = inlineCode(c)
+  if (code !== null) {
+    const base = c.name === 'osascript' ? v('process', 'osascript runs AppleScript that can control other apps') : v('local', `runs inline ${c.name} code`)
+    return max(base, judgeCode(code, x))
+  }
+  if (args.length === 0 && c.name !== 'osascript') {
+    if (c.cmd.stdinText !== undefined) return max(v('local', `runs ${c.name} code from a heredoc`), judgeCode(c.cmd.stdinText, x))
+    const fetched = scriptSource(undefined, c, x)
+    return fetched.effect !== 'read' ? fetched : v('local', `starts ${c.name}`)
+  }
   if (/^python/.test(c.name)) {
     const m = args.findIndex((a) => a.text === '-m')
     const mod = m >= 0 ? args[m + 1]?.text : undefined
@@ -321,7 +537,137 @@ function interpreter(c: Call, x: Ctx): V {
   }
   if (c.name === 'bun') return N.jsPm(c, x)
   if (c.name === 'osascript') return v('process', 'osascript runs AppleScript that can control other apps')
-  return v('local', `runs ${render(c, undefined, 1)}`)
+  const script = positionals(args, ['-W', '-X', '-r', '--require', '--import', '--loader', '-I', '-M', '-m'])[0]
+  let out = v('local', `runs ${render(c, undefined, 1)}`)
+  if (script && script.text !== '-') out = max(out, scriptSource(script, c, x))
+  else if (c.cmd.stdinText !== undefined) out = max(out, judgeCode(c.cmd.stdinText, x))
+  else out = max(out, scriptSource(undefined, c, x))
+  return out
+}
+
+/** the code passed inline (`python3 -c`, `node -e`, `perl -e`, `osascript -e`, `deno eval`), or null */
+function inlineCode(c: Call): string | null {
+  const args = c.args
+  if (c.name === 'deno' && args[0]?.text === 'eval') return args.slice(1).filter((a) => !isFlag(a)).map((a) => a.text).join('\n') || null
+  const parts: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i].text
+    if (args[i].quoted || !t.startsWith('-')) {
+      if (/^python/.test(c.name) || c.name === 'node' || c.name === 'bun') break // script name: the rest are its args
+      continue
+    }
+    const takes =
+      /^python/.test(c.name) ? /^-[a-zA-Z]*c$/.test(t) :
+      c.name === 'node' || c.name === 'bun' ? /^(-e|--eval|-p|--print|-pe|-ep)$/.test(t) :
+      c.name === 'php' ? t === '-r' :
+      /^-[a-zA-Z]*[eE]$/.test(t)
+    if (takes && args[i + 1]) {
+      parts.push(args[i + 1].text)
+      i++
+      if (/^python/.test(c.name)) break
+    } else if (/^python/.test(c.name) && /^-[a-zA-Z]*c./.test(t)) {
+      parts.push(t.slice(t.indexOf('c') + 1))
+      break
+    }
+  }
+  return parts.length ? parts.join('\n') : null
+}
+
+/** apis that run a shell command or another program */
+const SPAWN_API = /\b(os\.(system|popen|exec\w*|spawn\w*|posix_spawn\w*)|subprocess|pty\.spawn|commands\.getoutput|child_process|exec(File)?Sync|spawnSync|execa|shelljs|Bun\.spawn(Sync)?|Bun\.\$|Deno\.(run|Command)|IO\.popen|Open3|Kernel\.(system|exec|spawn)|shell_exec|passthru|proc_open|popen|do shell script)\b|\b(system|exec|spawn|execFile)\s*\(|`[^`]+`|%x[({[]|\bqx[({[/]/
+/** apis that send a request with a body, or open raw connections */
+const NET_SEND = /\b(requests|httpx|aiohttp|axios|session)\.(post|put|patch|delete)\b|\burlopen\([^)]*\bdata\s*=|\bRequest\([^)]*\bdata\s*=|\bmethod\s*[:=]\s*['"](POST|PUT|PATCH|DELETE)['"]|\bfetch\s*\([^)]*\bbody\s*:|\b(smtplib|ftplib|paramiko|telnetlib)\b|\bnet\.(connect|createConnection)\b|\bsocket\.(socket|create_connection)\b|Net::HTTP(::(Post|Put|Patch|Delete)|\.post)|LWP::UserAgent|\bcurl_exec\b/i
+
+/**
+ * inline interpreter code can do anything, so it is judged by what it visibly reaches for:
+ * shell commands it spawns (its string literals, and argv-style lists of them, are
+ * classified like bash) and requests it sends. anything else stays `local`
+ */
+function judgeCode(code: string, x: Ctx): V {
+  let out = v('read')
+  if (NET_SEND.test(code)) out = max(out, v('outward', `the inline code sends data over the network (${clipText(NET_SEND.exec(code)![0])})`))
+  if (!SPAWN_API.test(code)) return out
+  const lits = (src: string) => [...src.matchAll(/'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|`((?:[^`\\]|\\.)*)`/g)].map((m) => unescapeLit(m[1] ?? m[2] ?? m[3] ?? ''))
+  const candidates = new Set<string>(lits(code))
+  // argv lists: subprocess.run(['git', 'push']), system("git", "push")
+  for (const m of code.matchAll(/[[(]([^[\]()]*)[\])]/g)) {
+    const inner = lits(m[1])
+    if (inner.length > 1) candidates.add(inner.join(' '))
+  }
+  for (const cand of candidates) {
+    if (!cand.trim() || cand.length > 2000) continue
+    const r = x.recurse(cand)
+    if (r.effect !== 'read' && r.effect !== 'local') out = max(out, { ...r, reason: `the inline code runs \`${clipText(cand)}\`: ${r.reason ?? r.effect}` })
+  }
+  return max(v('local', 'the inline code runs other programs'), out)
+}
+
+function unescapeLit(s: string): string {
+  return s.replace(/\\(.)/g, (_m, ch: string) => (ch === 'n' ? '\n' : ch === 't' ? '\t' : ch))
+}
+
+/** classify code typed into a language repl (python, node, irb, ...) the way inline -c/-e code is */
+export function classifyCode(code: string, opts: { root: string; cwd: string }): Classification {
+  const vars = new Map<string, string | null>()
+  const downloaded = new Set<string>()
+  const x = { root: opts.root, cwd: opts.cwd, depth: 1, venv: false, src: code, vars, downloaded } as Ctx
+  x.recurse = (inner) => classifyString(inner, { root: opts.root, cwd: opts.cwd, depth: 2, src: inner, vars, downloaded })
+  x.dispatch = (words, cmd, prev) => dispatch(words, cmd, prev, x)
+  const r = max(v('local', 'runs code in a repl'), judgeCode(code, x))
+  return { effect: r.effect, reason: r.reason, ...(r.paths.length ? { paths: [...new Set(r.paths)] } : {}) }
 }
 
 export { parseShell } from './tools/shell-parse.ts'
+
+/** wrapper commands whose arguments (after their own flags) are another command */
+const UNWRAP = new Set(['sudo', 'doas', 'env', 'command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'ionice', 'xargs', 'timeout', 'gtimeout', 'caffeinate', 'stdbuf', 'setsid', 'unbuffer', 'chronic', 'watch', 'coproc', 'parallel'])
+const GIT_GLOBAL_VALUED = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env', '--super-prefix'])
+
+/**
+ * every simple command in a string the way bash will run it, for matching deny/ask rules: quotes
+ * removed, `\git` / `/usr/bin/git` / `"git"` as `git`, wrappers (env, sudo, timeout, xargs, ...)
+ * peeled off, git's global options (-C, -c) dropped, and the bodies of bash -c / eval /
+ * $(...) included. text matching stays a convenience, not a sandbox; this only closes the
+ * cheap spellings
+ */
+export function commandUnits(command: string, depth = 0): string[] {
+  const out = new Set<string>()
+  if (depth > MAX_DEPTH) return []
+  const parsed = parseShell(command)
+  const add = (ws: string[], d: number) => {
+    if (!ws.length || d > MAX_DEPTH) return
+    const head = basename(ws[0])
+    const words = [head, ...ws.slice(1)]
+    out.add(words.join(' '))
+    if (head === 'git') {
+      const rest: string[] = []
+      for (let i = 1; i < words.length; i++) {
+        if (GIT_GLOBAL_VALUED.has(words[i])) i++
+        else if (rest.length === 0 && words[i].startsWith('-')) continue
+        else rest.push(words[i])
+      }
+      out.add(['git', ...rest].join(' '))
+    }
+    if (UNWRAP.has(head)) {
+      let i = 1
+      while (i < words.length && (words[i].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || /^\d+(\.\d+)?[smhd]?$/.test(words[i]))) {
+        if (/^-(n|u|C|s|k|I|P|L|d|g|p|S)$/.test(words[i]) && head !== 'nohup') i++
+        i++
+      }
+      add(words.slice(i), d + 1)
+    }
+    if ((SHELLS.has(head) || head === 'eval') && words.length > 1) {
+      const c = words.findIndex((w, k) => k > 0 && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(w))
+      const script = head === 'eval' ? words.slice(1).join(' ') : c > 0 ? words[c + 1] : undefined
+      if (script) for (const u of commandUnits(script, d + 1)) out.add(u)
+    }
+  }
+  for (const cmd of parsed.commands) {
+    let ws = cmd.words
+    while (ws.length && ((ASSIGN.test(ws[0].raw) && ASSIGN.test(ws[0].text)) || (!ws[0].quoted && KEYWORDS.has(ws[0].text)))) ws = ws.slice(1)
+    add(ws.map((w) => w.text), depth)
+    if (cmd.stdinText && ws[0] && SHELLS.has(basename(ws[0].text))) for (const u of commandUnits(cmd.stdinText, depth + 1)) out.add(u)
+  }
+  for (const sub of parsed.substitutions) for (const u of commandUnits(sub, depth + 1)) out.add(u)
+  return [...out]
+}

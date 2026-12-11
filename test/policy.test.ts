@@ -5,7 +5,7 @@ import { PermissionPolicy, shellUnits } from '../src/policy.ts'
 import type { Effect, PermissionMode, Verdict } from '../src/types.ts'
 
 const ROOT = '/work/proj'
-const MODES: PermissionMode[] = ['plan', 'ask', 'auto', 'trusted', 'yolo']
+const MODES: PermissionMode[] = ['plan', 'ask', 'auto', 'review', 'trusted', 'yolo']
 const EFFECTS: Effect[] = ['read', 'local', 'process', 'outward', 'destructive']
 
 function policy(rules: { allow?: string[]; ask?: string[]; deny?: string[] } = {}) {
@@ -20,6 +20,7 @@ describe('permission policy', () => {
       plan: ['allow', 'deny', 'deny', 'deny', 'deny'],
       ask: ['allow', 'ask', 'ask', 'ask', 'ask'],
       auto: ['allow', 'allow', 'ask', 'ask', 'ask'],
+      review: ['allow', 'allow', 'ask', 'ask', 'ask'],
       trusted: ['allow', 'allow', 'allow', 'ask', 'ask'],
       yolo: ['allow', 'allow', 'allow', 'allow', 'allow'],
     }

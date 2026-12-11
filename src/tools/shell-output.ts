@@ -5,6 +5,9 @@ import { closeSync, mkdirSync, openSync, renameSync, writeFileSync, writeSync, c
 import { dirname } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
+/** spill files and job logs stop growing here (per command / per job) */
+export const SPILL_CAP_BYTES = 64 * 1024 * 1024
+
 export const HEAD_BYTES = 16 * 1024
 export const TAIL_BYTES = 16 * 1024
 export const LINE_CAP = 2000
@@ -88,6 +91,9 @@ export class Capture {
   bytes = 0
   spillPath: string | null = null
   spillError: string | null = null
+  /** the spill file hit SPILL_CAP_BYTES and stopped growing */
+  spillCapped = false
+  #written = 0
   #head: Entry[] = []
   #headSize = 0
   #headFull = false
@@ -150,7 +156,19 @@ export class Capture {
   #flush(): void {
     if (this.#fd === null || !this.#pending) return
     try {
-      writeSync(this.#fd, this.#pending)
+      const room = SPILL_CAP_BYTES - this.#written
+      if (Buffer.byteLength(this.#pending) > room) {
+        // a runaway command (`yes`, `seq 1 1e12`) must not fill the disk: stop the file here.
+        // head + tail stay in memory, so the result is still complete in shape
+        writeSync(this.#fd, Buffer.from(this.#pending).subarray(0, Math.max(0, room)))
+        writeSync(this.#fd, `\n[tack: log capped at ${SPILL_CAP_BYTES / 1024 / 1024} MB; later output kept only as the tail shown in the result]\n`)
+        closeSync(this.#fd)
+        this.#fd = null
+        this.spillCapped = true
+      } else {
+        writeSync(this.#fd, this.#pending)
+        this.#written += Buffer.byteLength(this.#pending)
+      }
     } catch (err) {
       this.spillError = (err as Error).message
     }

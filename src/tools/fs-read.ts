@@ -20,7 +20,7 @@ import {
   shortSize,
   sniffKind,
   stripAnsi,
-  suggestSimilar,
+  suggestSimilar, credentialRead
 } from './fs-util.ts'
 import type { FsToolOptions } from './fs-util.ts'
 import { NOISE_DIRS, gitIgnored, gitignoreFallback } from './fs-walk.ts'
@@ -62,7 +62,7 @@ export function readTool(opts: FsToolOptions): ToolSpec<ReadInput> {
       required: ['path'],
       additionalProperties: false,
     },
-    classify: () => ({ effect: 'read' }),
+    classify: (input, ctx) => credentialRead(input.path, ctx),
     summarize(input) {
       const p = shortInputPath(input.path)
       if (input.offset === undefined && input.limit === undefined) return `read ${p}`

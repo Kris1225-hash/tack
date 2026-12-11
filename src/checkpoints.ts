@@ -12,7 +12,7 @@
 import { spawn } from 'node:child_process'
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { devNull, homedir } from 'node:os'
-import { dirname, join, relative, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { isInside, resolvePath } from './tools/paths.ts'
 import type { Checkpointer, CheckpointInfo, FileChange, RestoreResult } from './types.ts'
@@ -66,6 +66,8 @@ interface GitOpts {
   excludesFile?: string
   /** exit codes that count as success besides 0 */
   ok?: number[]
+  /** pathspec-style arguments are patterns here (check-ignore refuses literal pathspecs) */
+  patterns?: boolean
 }
 
 class GitError extends Error {
@@ -218,6 +220,65 @@ export class ShadowGitCheckpointer implements Checkpointer {
         changes.push({ path, status: code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'modified', added, removed })
       }
       return changes.sort((a, b) => cmp(a.path, b.path))
+    })
+  }
+
+  /**
+   * which of these absolute paths a snapshot would leave out, so restoring can't bring back
+   * what a write does to them: gitignored or default-excluded files (.env, node_modules/),
+   * files over the size cap, files with other hard links (restore re-creates the file, so the
+   * other names keep the new content), anything in .git or the checkpoint store, paths outside
+   * the workspace. returns [{path, why}] for the uncovered ones only
+   */
+  uncovered(paths: string[]): Promise<Array<{ path: string; why: string }>> {
+    if (!this.#available || !paths.length) return Promise.resolve([])
+    return this.#lock(async () => {
+      const out: Array<{ path: string; why: string }> = []
+      const check: Array<{ path: string; rel: string }> = []
+      for (const p of paths) {
+        const rel = this.#rel(p)
+        if (rel === null) {
+          out.push({ path: p, why: 'it is outside the workspace' })
+          continue
+        }
+        if (rel.split('/').some((seg) => seg.toLowerCase() === '.git')) {
+          out.push({ path: p, why: "it is inside .git (the repo's own metadata is never snapshotted)" })
+          continue
+        }
+        const abs = join(this.#root, rel)
+        if (isInside(this.gitDir, abs) || isInside(abs, this.gitDir)) {
+          out.push({ path: p, why: 'it is part of the checkpoint store' })
+          continue
+        }
+        try {
+          const st = lstatSync(abs)
+          if (st.isFile() && st.size > this.#maxFileBytes) {
+            out.push({ path: p, why: `it is over the ${Math.round(this.#maxFileBytes / 1048576)} MB snapshot limit` })
+            continue
+          }
+          if (st.isFile() && st.nlink > 1) {
+            out.push({ path: p, why: 'it has other hard links, which a restore would leave changed' })
+            continue
+          }
+        } catch {
+          /* doesn't exist yet: only ignore rules matter */
+        }
+        if (rel) check.push({ path: p, rel })
+      }
+      if (check.length) {
+        // tracked (already-snapshotted) files stay covered even if they match an ignore rule now
+        const r = await this.#gitRun(['check-ignore', '-z', '-v', '-n', '--stdin'], { input: check.map((c) => c.rel).join('\0') + '\0', ok: [1], patterns: true })
+        const f = r.stdout.split('\0')
+        for (let i = 0; i + 3 < f.length; i += 4) {
+          const [source, , pattern, rel] = [f[i], f[i + 1], f[i + 2], f[i + 3]]
+          if (!source) continue
+          const hit = check.find((c) => c.rel === rel)
+          if (!hit) continue
+          const from = source === join(this.gitDir, 'info', 'exclude') ? "tack's default excludes" : source === this.#largeList ? 'the snapshot size limit' : isAbsolute(source) ? relative(this.#root, source) || source : source
+          out.push({ path: hit.path, why: `it is ignored (${pattern} in ${from}), and snapshots skip ignored files` })
+        }
+      }
+      return out
     })
   }
 
@@ -477,7 +538,7 @@ export class ShadowGitCheckpointer implements Checkpointer {
     ]
   }
 
-  #env(index?: string): NodeJS.ProcessEnv {
+  #env(index?: string, patterns = false): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = {}
     // drop inherited GIT_* (e.g. when tack runs inside a git hook) so nothing leaks in
     for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('GIT_')) env[k] = v
@@ -493,6 +554,7 @@ export class ShadowGitCheckpointer implements Checkpointer {
       LC_ALL: 'C',
     })
     if (index) env.GIT_INDEX_FILE = index
+    if (patterns) delete env.GIT_LITERAL_PATHSPECS
     return env
   }
 
@@ -519,7 +581,7 @@ export class ShadowGitCheckpointer implements Checkpointer {
 
   #run(args: string[], o: GitOpts, inRepo = true): Promise<GitRun> {
     return new Promise<GitRun>((resolve, reject) => {
-      const child = spawn(this.#git, args, { cwd: inRepo ? this.#root : undefined, env: this.#env(o.index), stdio: ['pipe', 'pipe', 'pipe'] })
+      const child = spawn(this.#git, args, { cwd: inRepo ? this.#root : undefined, env: this.#env(o.index, o.patterns), stdio: ['pipe', 'pipe', 'pipe'] })
       const out: Buffer[] = []
       const err: Buffer[] = []
       child.stdout.on('data', (b: Buffer) => out.push(b))

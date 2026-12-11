@@ -648,9 +648,11 @@ describe('headless', () => {
     const err = capture()
     const code = await runHeadless(rt, 'q', { json: false, stdout: out, stderr: err })
     assert.equal(code, 1)
-    assert.equal(out.text, 'let me look.\n\nthe answer is **42**.\n') // not a tty: raw markdown
-    assert.doesNotMatch(out.text, /sub chatter/)
-    assert.equal(err.text.split('\n')[0], '● read a.ts  ✓ 3 lines')
+    // piped stdout carries only the answer (raw markdown); narration before tool calls goes to stderr
+    assert.equal(out.text, 'the answer is **42**.\n')
+    assert.doesNotMatch(out.text, /sub chatter|let me look/)
+    assert.equal(err.text.split('\n')[0], '  let me look.')
+    assert.equal(err.text.split('\n')[1], '● read a.ts  ✓ 3 lines')
     assert.match(err.text, /cut off at max_tokens/)
     assert.doesNotMatch(err.text, /\x1b/) // plain when stderr isn't a tty
   })

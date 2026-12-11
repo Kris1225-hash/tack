@@ -110,6 +110,16 @@ export class Renderer {
         return
       case 'message_to_user':
         return this.#message(ev.agentId, ev.text)
+      case 'review': {
+        this.#begin('notice')
+        const t = this.#t
+        const mark = ev.decision === 'allow' ? t.green('✓') : ev.decision === 'deny' ? t.red('✗') : t.yellow('?')
+        const verdict = ev.decision === 'allow' ? 'approved' : ev.decision === 'deny' ? 'blocked' : "couldn't decide"
+        const who = ev.model.replace(/^claude-/, '')
+        this.#line(this.#prefix(ev.agentId) + `  ${mark} ${t.dim(`${who} ${verdict}`)} ${t.muted(truncate(ev.summary, Math.max(20, this.width - 30)))} ${t.dim(`· ${(ev.ms / 1000).toFixed(1)}s`)}`)
+        if (ev.decision !== 'allow' || ev.risk !== 'low') this.#line(this.#prefix(ev.agentId) + '    ' + t.dim(truncate(ev.reason, Math.max(20, this.width * 3))))
+        return
+      }
       case 'compacted':
         this.#begin('notice')
         this.#line(this.#prefix(ev.agentId) + this.#t.dim('⟲ context compacted · older turns were summarized to make room'))

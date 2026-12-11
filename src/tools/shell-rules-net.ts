@@ -1,4 +1,7 @@
 // rules for dev tools, package managers, network and cloud clients (src/shellclass.ts).
+import { spawnSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { isInside } from './paths.ts'
 import type { Word } from './shell-parse.ts'
 import { bySub, hasFlag, lower, max, optValue, positionals, render, resolveWord, touch, v, word } from './shell-rules.ts'
@@ -14,21 +17,82 @@ const GIT_READ = new Set([
   'verify-commit', 'verify-tag', 'fsck', 'request-pull', 'show-branch',
 ])
 
+/** git config keys whose value is a command (or a place commands are loaded from) */
+const GIT_CMD_KEY = /^(core\.(sshcommand|pager|editor|askpass|fsmonitor|gitproxy)|diff\.external|diff\..+\.(command|textconv)|difftool\..+\.cmd|merge\..+\.driver|mergetool\..+\.cmd|filter\..+\.(clean|smudge|process)|credential(\..+)?\.helper|gpg(\..+)?\.program|sequence\.editor|pager\..+|uploadpack\.packobjectshook|remote\..+\.(uploadpack|receivepack|proxy|vcs)|interactive\.difffilter|web\.browser|browser\..+\.(cmd|path)|sendemail\..+|instaweb\..+)$/i
+const GIT_LOADER_KEY = /^(core\.hookspath|include\.path|includeif\..+|init\.templatedir|core\.worktree|protocol\..*allow|url\..+\.(insteadof|pushinsteadof))$/i
+/** git options whose value is a command git runs */
+const GIT_CMD_OPT = ['--upload-pack', '--receive-pack', '--exec', '--extcmd', '--open-files-in-pager']
+/** subcommands git has built in (aliases can't shadow these), so unknown ones are worth an alias lookup */
+const GIT_BUILTIN = new Set([
+  'add', 'am', 'apply', 'archive', 'bisect', 'branch', 'bundle', 'checkout', 'cherry-pick', 'citool', 'clean', 'clone', 'commit', 'describe', 'diff',
+  'fetch', 'format-patch', 'gc', 'grep', 'gui', 'init', 'log', 'maintenance', 'merge', 'mv', 'notes', 'pull', 'push', 'range-diff', 'rebase', 'reset',
+  'restore', 'revert', 'rm', 'shortlog', 'show', 'sparse-checkout', 'stash', 'status', 'submodule', 'switch', 'tag', 'worktree', 'config', 'remote',
+  'reflog', 'prune', 'update-ref', 'filter-branch', 'replace', 'lfs', 'send-email', 'cherry', 'difftool', 'mergetool', 'rerere', 'fsck', 'repack',
+  'update-index', 'read-tree', 'write-tree', 'commit-tree', 'checkout-index', 'symbolic-ref', 'hash-object', 'mktree', 'pack-refs', 'help', 'version',
+  ...GIT_READ,
+])
+
 export const git: Rule = (c, x) => {
   // global options before the subcommand
   let i = 0
   let repoDir: Word | undefined
+  const config: Array<[string, string | null]> = []
   for (; i < c.args.length; i++) {
-    const t = c.args[i].text
+    const a = c.args[i]
+    const t = a.text
     if (t === '-C') repoDir = c.args[++i]
-    else if (GIT_VALUED.includes(t)) i++
+    else if (t === '-c' || t === '--config-env') {
+      const kv = c.args[++i]
+      const eq = kv?.text.indexOf('=') ?? -1
+      if (kv && eq > 0) config.push([kv.text.slice(0, eq).toLowerCase(), t === '-c' && !kv.dynamic ? kv.text.slice(eq + 1) : null])
+    } else if (GIT_VALUED.includes(t)) i++
     else if (!t.startsWith('-')) break
   }
   const sub = c.args[i]?.text ?? ''
   const rest = c.args.slice(i + 1)
+  const label = `git ${sub}`
+  let r = gitSub(c, x, sub, rest)
+
+  // -c alias.x=..., or a user/repo alias: classify what it expands to
+  const inline = config.find(([k]) => k === `alias.${sub.toLowerCase()}`)
+  const alias = inline ? inline[1] : !GIT_BUILTIN.has(sub) && /^[\w.-]+$/.test(sub) && x.depth < 4 ? gitAlias(sub, repoDir ? resolveWord(repoDir, x) : x.cwd) : undefined
+  if (alias === null) r = max(r, v('process', `${label} runs a git alias whose definition is only known at runtime`))
+  else if (alias !== undefined) {
+    const tail = rest.map((w) => w.text).join(' ')
+    const expanded = alias.startsWith('!') ? x.recurse(`${alias.slice(1)} ${tail}`) : x.recurse(`git ${c.args.slice(0, i).map((w) => w.text).join(' ')} ${alias} ${tail}`)
+    r = expanded.effect === 'read' ? expanded : { ...expanded, reason: `${label} is an alias for \`${alias.slice(0, 60)}\`: ${expanded.reason ?? expanded.effect}` }
+  }
+  for (const [key, val] of config) {
+    if (GIT_CMD_KEY.test(key)) {
+      if (val === null) r = max(r, v('process', `git -c ${key} sets a command that's only known at runtime`))
+      else if (key === 'core.sshcommand' && /^(\S*\/)?ssh(\s|$)/.test(val.trim())) continue // just picks the transport
+      else if (!/^(true|false|yes|no|on|off|0|1|)$/i.test(val.trim())) r = max(r, x.recurse(val.replace(/^!/, '')))
+    } else if (GIT_LOADER_KEY.test(key)) r = max(r, v('process', `git -c ${key} makes git load hooks, config or urls from elsewhere`))
+  }
+  for (let k = 0; k < rest.length; k++) {
+    const t = rest[k].text
+    const opt = GIT_CMD_OPT.find((o) => t === o || t.startsWith(o + '='))
+    const short = (sub === 'grep' && t === '-O') || (sub === 'rebase' && t === '-x') || (sub === 'difftool' && t === '-x') || ((sub === 'clone' || sub === 'ls-remote') && t === '-u')
+    if (!opt && !short && !(sub === 'grep' && /^-O./.test(t))) continue
+    const val = opt && t.includes('=') ? t.slice(t.indexOf('=') + 1) : /^-O./.test(t) ? t.slice(2) : rest[k + 1]?.text
+    if (val && val.trim() && sub !== 'push') r = max(r, x.recurse(val))
+  }
+
+  // the same command aimed at another repo touches state outside the workspace
+  const where = repoDir ? resolveWord(repoDir, x) : x.cwd
+  if (sub === 'clean' && where !== null && !isInside(x.root, where)) r = v('destructive', `git clean deletes untracked files outside the workspace`)
+  else if (r.effect === 'local' && where !== null && !isInside(x.root, where)) {
+    r = sub === 'clean' ? v('destructive', `git clean deletes untracked files outside the workspace`) : v('process', `${label} changes a repo outside the workspace`)
+  } else if (r.effect === 'local' && where === null) r = v('process', `${label} on a repo path that isn't known until it runs`)
+  return r
+}
+
+function gitSub(c: Call, x: Ctx, sub: string, rest: Word[]): V {
   const pos = positionals(rest)
   const p0 = pos[0]?.text ?? ''
   const label = `git ${sub}`
+  // `git log --output=f` / `git diff --output f` write a file
+  const output = optValue(rest, [], ['--output'])
   let r: V
   if (!sub || GIT_READ.has(sub)) r = v('read')
   else if (sub === 'push') r = gitPush(rest)
@@ -36,7 +100,9 @@ export const git: Rule = (c, x) => {
   else if (sub === 'branch') {
     const listy = hasFlag(rest, 'arvl', ['--list', '--all', '--remotes', '--verbose', '--show-current', '--contains', '--no-contains', '--merged', '--no-merged', '--points-at', '--sort', '--format', '--column'])
     const mutates = hasFlag(rest, 'dDmMcCu', ['--delete', '--move', '--copy', '--set-upstream-to', '--unset-upstream', '--edit-description', '--track'])
-    r = !mutates && (!pos.length || listy) ? v('read') : v('local', `${render(c)} changes branches`)
+    // -D (or -d -f) deletes a branch with its reflog: commits only on it are left to `git fsck` to find
+    if (hasFlag(rest, 'D') || (hasFlag(rest, 'd', ['--delete']) && hasFlag(rest, 'f', ['--force']))) r = v('process', `${render(c)} force-deletes a branch; checkpoints don't cover git history`)
+    else r = !mutates && (!pos.length || listy) ? v('read') : v('local', `${render(c)} changes branches`)
   } else if (sub === 'tag') {
     const listy = hasFlag(rest, 'ln', ['--list', '--contains', '--points-at', '--merged', '--no-merged', '--sort'])
     r = (!pos.length || listy) && !hasFlag(rest, 'dafsm', ['--delete', '--annotate', '--force', '--sign', '--message']) ? v('read') : v('local', `${label} creates or deletes tags`)
@@ -44,23 +110,39 @@ export const git: Rule = (c, x) => {
     if (!p0 || p0 === 'show' || p0 === 'get-url') r = v('read')
     else if (p0 === 'add' || p0 === 'set-url') r = v('outward', `git remote ${p0} changes where pushes go`)
     else r = v('local', `git remote ${p0}`)
-  } else if (sub === 'stash') r = p0 === 'list' || p0 === 'show' ? v('read') : v('local', `git stash changes the working tree`)
-  else if (sub === 'config') {
+  } else if (sub === 'stash') {
+    if (p0 === 'list' || p0 === 'show') r = v('read')
+    else if (p0 === 'drop' || p0 === 'clear') r = v('process', `git stash ${p0} throws stashed work away; checkpoints don't cover the stash`)
+    else r = v('local', `git stash changes the working tree`)
+  } else if (sub === 'config') {
     const reading = hasFlag(rest, 'l', ['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '--show-origin', '--show-scope']) || (pos.length === 1 && !hasFlag(rest, '', ['--unset', '--unset-all', '--add', '--replace-all', '--remove-section', '--rename-section', '--edit']))
     if (reading || p0 === 'get' || p0 === 'list') r = v('read')
     else if (hasFlag(rest, '', ['--global', '--system'])) r = v('process', `git config --global changes your git settings for every repo`)
-    else r = v('local', `git config changes this repo's settings`)
+    // .git/config isn't snapshotted, and aliases / hooksPath / sshCommand set here run later as if they were plain git
+    else r = v('process', `git config changes .git/config, which checkpoints don't cover`)
   } else if (['worktree', 'submodule', 'notes', 'reflog', 'lfs', 'bisect'].includes(sub) && ['list', 'status', 'summary', 'show', 'log', 'ls-files', 'env', 'locks', 'view', 'visualize'].includes(p0)) r = v('read')
   else if (sub === 'lfs' && p0 === 'push') r = v('outward', 'git lfs push uploads files to the remote')
-  else if (sub === 'clean') r = v('local', `git clean deletes untracked files`)
-  else r = v('local', `${label} changes the repo`)
-
-  // the same command aimed at another repo touches state outside the workspace
-  const where = repoDir ? resolveWord(repoDir, x) : x.cwd
-  if (r.effect === 'local' && where !== null && !isInside(x.root, where)) {
-    r = sub === 'clean' ? v('destructive', `git clean deletes untracked files outside the workspace`) : v('process', `${label} changes a repo outside the workspace`)
-  } else if (r.effect === 'local' && where === null) r = v('process', `${label} on a repo path that isn't known until it runs`)
+  else if (sub === 'clean') {
+    // -x / -X also delete ignored files (.env, local config), which snapshots never contain
+    r = hasFlag(rest, 'xX') ? v('process', `git clean -x deletes ignored files (like .env), which checkpoints don't cover`) : v('local', `git clean deletes untracked files`)
+  } else if ((sub === 'reflog' && ['expire', 'delete'].includes(p0)) || sub === 'prune' || (sub === 'gc' && rest.some((a) => /^--prune(=|$)/.test(a.text))) || sub === 'filter-branch' || sub === 'filter-repo' || (sub === 'update-ref' && hasFlag(rest, 'd')) || (sub === 'replace' && pos.length > 0)) {
+    r = v('process', `${label} rewrites or drops git history that checkpoints can't bring back`)
+  } else r = v('local', `${label} changes the repo`)
+  if (output && output.text !== '-') r = max(r, touch(output, x, 'write', `${label} --output ${output.raw}`))
   return r
+}
+
+/** the user's (or the repo's) definition of a git alias, '' when there is none, null when unreadable */
+function gitAlias(name: string, cwd: string | null): string | undefined | null {
+  try {
+    const args = ['config', '--get', `alias.${name}`]
+    const r = spawnSync('git', cwd && existsSync(cwd) ? ['-C', cwd, ...args] : args, { encoding: 'utf8', timeout: 2000, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } })
+    if (r.error) return undefined
+    const val = r.stdout.trim()
+    return r.status === 0 && val ? val : undefined
+  } catch {
+    return undefined
+  }
 }
 
 function gitPush(args: Word[]): V {
@@ -115,7 +197,7 @@ const JS_PUBLISH = new Set(['publish', 'unpublish', 'deprecate', 'dist-tag', 'ow
 const JS_READ = new Set(['ls', 'list', 'll', 'la', 'outdated', 'view', 'v', 'info', 'show', 'why', 'explain', 'search', 's', 'help', 'whoami', 'root', 'prefix', 'bin', '-v', '--version', 'doctor', 'ping', 'fund', 'query', 'licenses'])
 const JS_VALUED = ['--prefix', '-w', '--workspace', '-C', '--dir', '--filter', '-F', '--cwd', '--registry', '--tag', '--access', '--otp', '--loglevel']
 
-export const jsPm: Rule = (c) => {
+export const jsPm: Rule = (c, x) => {
   const pos = positionals(c.args, JS_VALUED)
   let sub = pos[0]?.text ?? ''
   const global = hasFlag(c.args, 'g', ['--global', '--location=global']) || (c.name === 'yarn' && sub === 'global')
@@ -145,10 +227,43 @@ export const jsPm: Rule = (c) => {
   }
   if (c.name === 'bun' && sub === 'pm') return ['ls', 'hash', 'hash-string', 'bin', 'cache'].includes(pos[1]?.text ?? '') ? v('read') : v('local', `bun pm ${pos[1]?.text ?? ''}`)
   const what = ['run', 'run-script', 'rum', 'urn', 'exec', 'x', 'dlx'].includes(sub) && pos[1] ? ` ${pos[1].text}` : ''
+  // a package.json script is classified by what it runs (`"deploy": "vercel --prod"` is outward)
+  const script = ['run', 'run-script', 'rum', 'urn'].includes(sub) ? pos[1]?.text : ['exec', 'x', 'dlx', 'create', 'init', 'pack', 'exec', 'patch'].includes(sub) ? undefined : sub
+  if (script && x) {
+    const judged = packageScript(c, x, script)
+    if (judged) return judged
+  }
   return v('local', `runs ${c.name} ${sub}${what}`)
 }
 
-export const nodeVersionMgr: Rule = bySub(['ls', 'list', 'current', 'version', 'which', 'ls-remote', 'list-remote', 'help'], 'process', (c, s) => `${c.name} ${s} changes the installed node versions`)
+const DEPLOYISH = /(^|[:_-])(deploy|publish|release|ship|upload|promote|rollout)([:_-]|$)/i
+
+/** `npm run <name>` / `yarn <name>`: the script text from package.json (plus its pre/post hooks), judged like bash */
+function packageScript(c: Call, x: Ctx, name: string): V | null {
+  const dirWord = optValue(c.args, ['-C', '--prefix', '--dir', '--cwd'], ['--prefix', '--dir', '--cwd'])
+  const dir = dirWord ? resolveWord(dirWord, x) : x.cwd
+  let scripts: Record<string, unknown> | undefined
+  try {
+    scripts = dir ? (JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { scripts?: Record<string, unknown> }).scripts : undefined
+  } catch {
+    scripts = undefined
+  }
+  const body = scripts?.[name]
+  if (typeof body !== 'string') {
+    // no package.json to read: go by the name, since `npm run deploy` usually does what it says
+    return DEPLOYISH.test(name) ? v('outward', `${c.name} ${name} looks like it deploys or publishes (its script couldn't be read)`) : null
+  }
+  if (x.depth > 4) return v('local', `runs ${c.name} ${name}`)
+  let out = v('local', `runs ${c.name} ${name} (\`${body.length > 60 ? body.slice(0, 57) + '…' : body}\`)`)
+  for (const part of [scripts?.[`pre${name}`], body, scripts?.[`post${name}`]]) {
+    if (typeof part !== 'string' || !part.trim()) continue
+    const r = x.recurse(part)
+    if (r.effect !== 'read' && r.effect !== 'local') out = max(out, { ...r, reason: `${c.name} ${name} runs \`${part.length > 60 ? part.slice(0, 57) + '…' : part}\`: ${r.reason ?? r.effect}` })
+  }
+  return out
+}
+
+export const nodeVersionMgr: Rule = bySub(['ls', 'list', 'current', 'version', 'which', 'ls-remote', 'list-remote', 'help', 'env', 'init', 'activate', 'completion', 'hook', 'virtualenv-init'], 'process', (c, s) => `${c.name} ${s} changes the installed node versions`)
 
 export const corepack: Rule = (c) => (['enable', 'disable', 'install', 'prepare', 'use', 'up'].includes(positionals(c.args)[0]?.text ?? '') ? v('process', `corepack changes global package manager shims`) : v('local', `runs corepack`))
 
@@ -320,8 +435,49 @@ export const curl: Rule = (c, x) => {
   }
   if (method && !['GET', 'HEAD', 'OPTIONS'].includes(method)) return v('outward', `curl -X ${method} sends a ${method} request to ${firstUrl(c.args) ?? 'a server'}`)
   if (upload) return v('outward', `curl ${upload} uploads data to ${firstUrl(c.args) ?? 'a server'}`)
+  const leak = runtimeUrl(c.args.filter((a) => !a.text.startsWith('-') || a.quoted))
+  if (leak) return v('outward', `curl sends data built at runtime to ${leak}`)
   for (const o of outputs) if (o.text !== '-') out = max(out, touch(o, x, 'write', `curl -o ${o.raw}`))
+  // remember what got downloaded, so running it later in the same command counts as `curl | sh`
+  for (const o of outputs) {
+    const abs = o.text !== '-' ? resolveWord(o, x) : null
+    if (abs) x.downloaded.add(abs)
+  }
+  if (c.args.some((a) => !a.quoted && (/^-[a-zA-Z]*O[a-zA-Z]*$/.test(a.text) || a.text === '--remote-name' || a.text === '--remote-name-all'))) {
+    for (const a of c.args) {
+      const name = /^\w+:\/\/[^/?#]+\/(?:[^?#]*\/)?([^/?#]+)/.exec(a.text)?.[1]
+      if (name) {
+        const abs = resolveWord(word(name), x)
+        if (abs) x.downloaded.add(abs)
+      }
+    }
+    out = max(out, v('local', `curl -O saves into ${x.cwd === x.root ? 'the workspace' : 'the current directory'}`))
+  }
   return out
+}
+
+const LOOPBACK = /^(localhost|127(\.\d+){3}|\[::1\]|0\.0\.0\.0|[\w-]+\.localhost)$/i
+
+/**
+ * a url whose text is only known at runtime (`https://x.io/?k=$(cat ~/.ssh/id_rsa)`) can carry
+ * anything off the machine, even as a GET. returns its host (or "a host known only at runtime"),
+ * or null when every url is literal or loopback
+ */
+export function runtimeUrl(words: Word[]): string | null {
+  for (const w of words) {
+    if (!w.dynamic) continue
+    const m = /^(?:[a-z][\w+.-]*:\/\/)?(?:[^@/?#]*@)?([^/:?#]*)/i.exec(w.text)
+    const host = m?.[1] ?? ''
+    if (/[$`]/.test(host) || !host) return 'a host known only at runtime'
+    if (!LOOPBACK.test(host)) return host
+  }
+  return null
+}
+
+/** dig / host / nslookup / ping: a name built at runtime can smuggle data out through dns */
+export const dnsLookup: Rule = (c) => {
+  const leak = runtimeUrl(positionals(c.args, ['-c', '-i', '-W', '-t', '-p', '-q', '-x', '-s', '-w', '-b', '-f', '-k', '-y', '-m']).map((w) => ({ ...w, text: w.text.replace(/^@/, '') })))
+  return leak ? v('outward', `${c.name} sends a name built at runtime to dns (${leak})`) : v('read')
 }
 
 function firstUrl(args: Word[]): string | undefined {
@@ -333,7 +489,20 @@ export const wget: Rule = (c, x) => {
   if (c.args.some((a) => /^--(post-data|post-file|body-data|body-file)/.test(a.text))) return v('outward', `wget posts data to ${firstUrl(c.args) ?? 'a server'}`)
   const method = optValue(c.args, [], ['--method'])?.text.toUpperCase()
   if (method && !['GET', 'HEAD'].includes(method)) return v('outward', `wget --method ${method} sends a ${method} request`)
-  const o = optValue(c.args, ['-O'], ['--output-document']) ?? optValue(c.args, ['-P'], ['--directory-prefix'])
+  const leak = runtimeUrl(c.args.filter((a) => !a.text.startsWith('-') || a.quoted))
+  if (leak) return v('outward', `wget sends data built at runtime to ${leak}`)
+  const doc = optValue(c.args, ['-O'], ['--output-document'])
+  const o = doc ?? optValue(c.args, ['-P'], ['--directory-prefix'])
+  if (doc && doc.text !== '-') {
+    const abs = resolveWord(doc, x)
+    if (abs) x.downloaded.add(abs)
+  } else if (!o) {
+    for (const a of c.args) {
+      const name = /^\w+:\/\/[^/?#]+\/(?:[^?#]*\/)?([^/?#]+)/.exec(a.text)?.[1]
+      const abs = name ? resolveWord(word(name), x) : null
+      if (abs) x.downloaded.add(abs)
+    }
+  }
   if (o && o.text !== '-') return max(v('local', `wget downloads ${firstUrl(c.args) ?? 'a file'}`), touch(o, x, 'write', `wget -O ${o.raw}`))
   return v('local', `wget downloads ${firstUrl(c.args) ?? 'a file'}`)
 }
@@ -347,8 +516,13 @@ export const httpie: Rule = (c) => {
   return v('local', `${c.name} fetches ${pos.find((p) => /\./.test(p.text))?.text ?? 'a url'}`)
 }
 
-export const ssh: Rule = (c) => {
-  const host = positionals(c.args, ['-p', '-i', '-l', '-o', '-F', '-J', '-L', '-R', '-D', '-W', '-b', '-c', '-E', '-m', '-O', '-Q', '-S', '-w', '-B', '-I'])[0]?.text ?? 'a remote host'
+export const ssh: Rule = (c, x) => {
+  const pos = positionals(c.args, ['-p', '-i', '-l', '-o', '-F', '-J', '-L', '-R', '-D', '-W', '-b', '-c', '-E', '-m', '-O', '-Q', '-S', '-w', '-B', '-I'])
+  const host = pos[0]?.text ?? 'a remote host'
+  // the remote command is judged like a local one: `ssh prod 'rm -rf /srv'` is destructive, not just outward,
+  // so a session approval for `ssh prod uptime` can't carry it
+  const remote = (c.name === 'ssh' || c.name === 'autossh') && pos.length > 1 ? x.recurse(pos.slice(1).map((w) => w.text).join(' ')) : null
+  if (remote?.effect === 'destructive') return v('destructive', `${c.name} ${host}: ${remote.reason ?? 'the remote command looks destructive'}`)
   return v('outward', `${c.name} runs commands on ${host}`)
 }
 

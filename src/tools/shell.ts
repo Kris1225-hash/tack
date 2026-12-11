@@ -1,12 +1,12 @@
 // bash + job (research/03 §5.7, §5.8): one-shot `/bin/bash -c` processes with a tracked
 // cwd per agent, bounded output, and background jobs instead of killed long commands.
 // job events (ready / notify / exit) reach the model through ProcessManager.remind.
-import { closeSync, createReadStream, mkdirSync, openSync, statSync, writeSync } from 'node:fs'
+import { closeSync, createReadStream, mkdirSync, openSync, readdirSync, statSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { classifyCommand } from '../shellclass.ts'
 import type { ToolContext, ToolResult, ToolSpec } from '../types.ts'
 import { displayPath, isInside, resolvePath } from './paths.ts'
-import { Capture, fmtAgo, fmtDuration, LineSplitter } from './shell-output.ts'
+import { Capture, fmtAgo, fmtDuration, LineSplitter, SPILL_CAP_BYTES } from './shell-output.ts'
 import { captureLoginEnv, groupAlive, killGroup, shellEnv, spawnBash, terminateGroup, waitGroupGone } from './shell-proc.ts'
 import type { Proc } from './shell-proc.ts'
 
@@ -90,6 +90,10 @@ export class ProcessManager {
     this.scratchDir = opts.scratchDir
     this.remind = opts.remind
     this.#envOverride = opts.env
+    // a resumed session reuses its scratch dir: carry on numbering past what's there, so a new
+    // job 1 doesn't read the old job 1's log as its own and old spill paths in history stay true
+    this.#nextJob = highest(join(this.scratchDir, 'jobs'), /^(\d+)\.log$/) + 1
+    this.#spillSeq = highest(this.scratchDir, /^bash-(\d+)\.log$/)
   }
 
   // ---------------------------------------------------------------- state
@@ -115,6 +119,16 @@ export class ProcessManager {
 
   get closed(): boolean {
     return this.#shutdown !== null
+  }
+
+  /**
+   * the process is exiting this instant (crash, process.exit): no time to wait, so just
+   * SIGTERM every group we know of. jobs run in their own sessions and would outlive us otherwise
+   */
+  killAllSync(): void {
+    const groups = new Set<number>([...this.#foreground, ...this.#strays])
+    for (const j of this.#jobs.values()) groups.add(j.proc.pid)
+    for (const pid of groups) killGroup(pid, 'SIGTERM')
   }
 
   /** kill every job's process group (and anything foreground commands left behind). idempotent */
@@ -350,8 +364,14 @@ export class ProcessManager {
     if (job.fd !== null) {
       const text = lines.join('\n') + '\n'
       try {
-        writeSync(job.fd, text)
-        job.bytes += Buffer.byteLength(text)
+        if (job.bytes + Buffer.byteLength(text) > SPILL_CAP_BYTES) {
+          writeSync(job.fd, `[tack: job log capped at ${SPILL_CAP_BYTES / 1024 / 1024} MB; newer output is only in the in-memory tail]\n`)
+          closeSync(job.fd)
+          job.fd = null
+        } else {
+          writeSync(job.fd, text)
+          job.bytes += Buffer.byteLength(text)
+        }
       } catch {
         /* disk full etc: the in-memory tail still works */
       }
@@ -634,9 +654,23 @@ export function shellTools(pm: ProcessManager): ToolSpec[] {
       required: ['command'],
       additionalProperties: false,
     },
-    classify(input, ctx) {
+    async classify(input, ctx) {
       const cwd = input.cwd ? resolvePath(ctx.root, input.cwd) : pm.cwdFor(ctx.agentId)
-      return classifyCommand(input.command, { root: ctx.root, cwd })
+      const cls = classifyCommand(input.command, { root: ctx.root, cwd })
+      // `local` is only free because a checkpoint can undo it. writes/deletes of files the
+      // snapshot doesn't hold (gitignored .env, files over the size cap) can't be undone
+      if (cls.effect === 'local' && cls.paths?.length) {
+        const cp = ctx.checkpoints as typeof ctx.checkpoints & { uncovered?: (paths: string[]) => Promise<Array<{ path: string; why: string }>> }
+        if (cp?.available && typeof cp.uncovered === 'function') {
+          const gaps = await cp.uncovered(cls.paths).catch(() => [])
+          // node_modules & build output are regenerable; deleting them is fine to do freely
+          const real = gaps.filter((g) => !/(^|\/)(node_modules|dist|build|target|\.next|\.turbo|__pycache__|\.venv|venv|\.pytest_cache|\.mypy_cache)(\/|$)/.test(g.path))
+          if (real.length) {
+            return { ...cls, effect: 'process', reason: `changes ${displayPath(ctx.root, real[0].path)}${real.length > 1 ? ` (+${real.length - 1} more)` : ''}, which undo can't restore: ${real[0].why}` }
+          }
+        }
+      }
+      return cls
     },
     run: (input, ctx) => pm.bash(input, ctx),
     summarize(input) {
@@ -696,6 +730,20 @@ function oneLine(s: string, max: number): string {
 
 function clip(s: string, max: number): string {
   return s.length > max ? `${s.slice(0, max)}…[+${s.length - max} chars]` : s
+}
+
+/** the largest number captured by `re` among the names in `dir` (0 if none, or no dir) */
+function highest(dir: string, re: RegExp): number {
+  let max = 0
+  try {
+    for (const name of readdirSync(dir)) {
+      const n = Number(re.exec(name)?.[1])
+      if (n > max) max = n
+    }
+  } catch {
+    /* no such dir yet */
+  }
+  return max
 }
 
 function exitLabel(job: Job): string {

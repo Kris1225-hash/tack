@@ -13,6 +13,8 @@ export interface Word {
   quoted: boolean
   /** the source slice, for showing in reasons */
   raw: string
+  /** has an unquoted glob pattern (`*`, `?`, `[..]`), so bash may replace it with matching file names */
+  glob?: boolean
 }
 
 export interface Redirect {
@@ -133,6 +135,9 @@ export function parseShell(src: string): ParseResult {
   let inWord = false
   let dynamic = false
   let quoted = false
+  /** an unquoted `{` / glob character went into the current word */
+  let braceCand = false
+  let globCand = false
   let wordStart = 0
   let pendingRedirect: string | null = null
   const heredocs: Array<{ delim: string; strip: boolean; cmd: SimpleCommand }> = []
@@ -146,10 +151,14 @@ export function parseShell(src: string): ParseResult {
   const endWord = (i: number) => {
     if (!inWord) return
     const word: Word = { text: buf, dynamic, quoted, raw: src.slice(wordStart, i) }
+    if (globCand && /[*?]|\[[^\]]+\]/.test(buf)) word.glob = true
+    const expanded = braceCand && pendingRedirect === null ? braceExpand(word) : [word]
     buf = ''
     inWord = false
     dynamic = false
     quoted = false
+    braceCand = false
+    globCand = false
     if (pendingRedirect !== null) {
       const op = pendingRedirect
       pendingRedirect = null
@@ -166,7 +175,7 @@ export function parseShell(src: string): ParseResult {
       }
       return
     }
-    cur.words.push(word)
+    cur.words.push(...expanded)
   }
   const endCommand = (sep: string) => {
     if (pendingRedirect !== null) {
@@ -350,6 +359,8 @@ export function parseShell(src: string): ParseResult {
       continue
     }
     startWord(i)
+    if (c === '{') braceCand = true
+    else if (c === '*' || c === '?' || c === '[') globCand = true
     buf += c
   }
   endWord(src.length)
@@ -398,13 +409,14 @@ export function parseShell(src: string): ParseResult {
       return end
     }
     if (n === "'") {
-      // ANSI-C quoting: $'...'
+      // ANSI-C quoting: $'...'. decode every escape bash does, so `$'\x67it' push` reads as `git push`
       quoted = true
       let j = i + 2
       for (; j < src.length && src[j] !== "'"; j++) {
         if (src[j] === '\\' && j + 1 < src.length) {
-          const e = src[++j]
-          buf += e === 'n' ? '\n' : e === 't' ? '\t' : e
+          const [text, used] = ansiEscape(src, j + 1)
+          buf += text
+          j += used
         } else buf += src[j]
       }
       if (j >= src.length) fail("unterminated $'")
@@ -438,4 +450,111 @@ export function parseShell(src: string): ParseResult {
     dynamic = true
     return end + 1
   }
+}
+
+/** decode one backslash escape inside $'...' (src[at] is the char after the backslash); returns [text, extra chars consumed] */
+function ansiEscape(src: string, at: number): [string, number] {
+  const e = src[at]
+  const simple: Record<string, string> = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v' }
+  if (simple[e] !== undefined) return [simple[e], 1]
+  const hex = (max: number) => {
+    const m = new RegExp(`^[0-9a-fA-F]{1,${max}}`).exec(src.slice(at + 1, at + 1 + max))
+    return m ? m[0] : ''
+  }
+  if (e === 'x') {
+    const h = hex(2)
+    return h ? [String.fromCharCode(parseInt(h, 16)), 1 + h.length] : ['\\x', 1]
+  }
+  if (e === 'u' || e === 'U') {
+    const h = hex(e === 'u' ? 4 : 8)
+    const cp = h ? parseInt(h, 16) : NaN
+    return h && cp <= 0x10ffff ? [String.fromCodePoint(cp), 1 + h.length] : ['\\' + e, 1]
+  }
+  if (/[0-7]/.test(e)) {
+    const m = /^[0-7]{1,3}/.exec(src.slice(at, at + 3))![0]
+    return [String.fromCharCode(parseInt(m, 8) & 0xff), m.length]
+  }
+  if (e === 'c' && at + 1 < src.length) return [String.fromCharCode(src.charCodeAt(at + 1) & 0x1f), 2]
+  return [e, 1]
+}
+
+/** index of the `}` closing the `{` at s[open], or -1 */
+function closeBrace(s: string, open: number): number {
+  let depth = 0
+  for (let i = open; i < s.length; i++) {
+    if (s[i] === '\\') i++
+    else if (s[i] === '{') depth++
+    else if (s[i] === '}' && --depth === 0) return i
+  }
+  return -1
+}
+
+/** split a brace body on its top-level commas */
+function braceParts(body: string): string[] {
+  const parts: string[] = []
+  let depth = 0
+  let cur = ''
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i]
+    if (c === '\\') {
+      cur += c + (body[i + 1] ?? '')
+      i++
+      continue
+    }
+    if (c === '{') depth++
+    else if (c === '}') depth--
+    if (c === ',' && depth === 0) {
+      parts.push(cur)
+      cur = ''
+    } else cur += c
+  }
+  parts.push(cur)
+  return parts
+}
+
+/** bash brace expansion of one string: `{git,push}` -> [git, push], `a{1..3}` -> [a1, a2, a3]. null when there is none */
+function braceStrings(text: string, budget: { left: number }): string[] | null {
+  for (let i = text.indexOf('{'); i >= 0; i = text.indexOf('{', i + 1)) {
+    if (i > 0 && text[i - 1] === '$') continue // ${var}
+    const end = closeBrace(text, i)
+    if (end < 0) return null
+    const body = text.slice(i + 1, end)
+    let alts: string[] | null = null
+    const parts = braceParts(body)
+    if (parts.length > 1) alts = parts
+    else {
+      const m = /^(-?\d+|[A-Za-z])\.\.(-?\d+|[A-Za-z])(?:\.\.(-?\d+))?$/.exec(body)
+      if (m) {
+        const num = /\d/.test(m[1])
+        const a = num ? Number(m[1]) : m[1].charCodeAt(0)
+        const b = num ? Number(m[2]) : m[2].charCodeAt(0)
+        const step = Math.max(1, Math.abs(Number(m[3] ?? 1)))
+        alts = []
+        for (let k = a; a <= b ? k <= b : k >= b; k += a <= b ? step : -step) {
+          alts.push(num ? String(k) : String.fromCharCode(k))
+          if (alts.length > budget.left) return null
+        }
+      }
+    }
+    if (!alts) continue
+    const pre = text.slice(0, i)
+    const post = text.slice(end + 1)
+    const out: string[] = []
+    for (const alt of alts) {
+      for (const s of braceStrings(pre + alt + post, budget) ?? [pre + alt + post]) {
+        if (--budget.left < 0) return null
+        out.push(s)
+      }
+    }
+    return out
+  }
+  return null
+}
+
+/** expand an unquoted brace pattern in a word into the words bash would see */
+function braceExpand(w: Word): Word[] {
+  const budget = { left: 256 }
+  const texts = braceStrings(w.text, budget)
+  if (texts === null) return budget.left < 0 ? [{ ...w, dynamic: true }] : [w]
+  return texts.map((text) => ({ ...w, text }))
 }

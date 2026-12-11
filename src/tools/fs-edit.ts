@@ -2,8 +2,8 @@
 // self-reporting normalization ladder, all-or-nothing multi-edits, staleness checks
 // instead of read-before-edit gates, and a clobber guard on whole-file writes.
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { basename, dirname } from 'node:path'
-import type { Classification, ToolContext, ToolResult, ToolSpec } from '../types.ts'
+import { basename, dirname, relative, sep } from 'node:path'
+import type { Checkpointer, Classification, ToolContext, ToolResult, ToolSpec } from '../types.ts'
 import { FileLedgerImpl } from './fs-ledger.ts'
 import { displayPath, isInside } from './paths.ts'
 import { unifiedDiff } from './fs-diff.ts'
@@ -49,10 +49,51 @@ const SNIPPET_CONTEXT = 4
 const SNIPPET_TOTAL_CAP = 120
 const SNIPPET_REGION_CAP = 60
 
-function classifyWrite(path: string, ctx: ToolContext): Classification {
+/**
+ * `local` means a checkpoint can undo it, so a write only counts as local when the snapshot
+ * would actually hold the file: not outside the workspace, not in .git (hooks run on the next
+ * commit), not in tack's own data, not gitignored (.env, node_modules/) or too big to snapshot
+ */
+async function classifyWrite(path: string, ctx: ToolContext): Promise<Classification> {
   const abs = canonicalPath(ctx.root, path)
-  if (isInside(ctx.root, abs)) return { effect: 'local', paths: [abs] }
-  return { effect: 'process', reason: `writes ${displayPath(ctx.root, abs)}, outside the workspace (not covered by undo)`, paths: [abs] }
+  const shown = displayPath(ctx.root, abs)
+  if (!isInside(ctx.root, abs)) return { effect: 'process', reason: `writes ${shown}, outside the workspace (not covered by undo)`, paths: [abs] }
+  if (relative(ctx.root, abs).split(sep).some((seg) => seg.toLowerCase() === '.git')) {
+    return { effect: 'process', reason: `writes ${shown}, inside .git: hooks and config there run later and aren't covered by undo`, paths: [abs] }
+  }
+  const dataDir = ctx.config?.dataDir ? canonicalPath(ctx.root, ctx.config.dataDir) : null
+  if (dataDir && isInside(dataDir, abs)) return { effect: 'process', reason: `writes ${shown}, inside tack's own data (sessions, checkpoints, memory)`, paths: [abs] }
+  const cp = ctx.checkpoints as Checkpointer & { uncovered?: (paths: string[]) => Promise<Array<{ path: string; why: string }>> }
+  if (cp?.available && typeof cp.uncovered === 'function') {
+    const gaps = await cp.uncovered([abs]).catch(() => [])
+    if (gaps.length) return { effect: 'process', reason: `writes ${shown}, which undo can't restore: ${gaps[0].why}`, paths: [abs] }
+  }
+  return { effect: 'local', paths: [abs] }
+}
+
+/**
+ * what each call was classified as. every call in a round is classified before any of them runs,
+ * so an earlier call (`ln -s ~/.ssh link`, a .gitignore edit) can change where a later write lands
+ * after it was approved as `local`. run() checks again and refuses if the answer got worse
+ */
+const approvedAs = new WeakMap<object, Classification>()
+
+async function classifyAndRemember(input: { path: string }, ctx: ToolContext): Promise<Classification> {
+  const c = await classifyWrite(input.path, ctx)
+  if (input && typeof input === 'object') approvedAs.set(input, c)
+  return c
+}
+
+async function stillLocal(input: { path: string }, ctx: ToolContext): Promise<ToolResult | null> {
+  const before = input && typeof input === 'object' ? approvedAs.get(input) : undefined
+  if (before?.effect !== 'local') return null
+  const now = await classifyWrite(input.path, ctx)
+  if (now.effect === 'local') return null
+  return fail(
+    `${displayPath(ctx.root, canonicalPath(ctx.root, input.path))} changed after this call was checked: it ${now.reason?.replace(/^writes \S+, /, '') ?? 'is no longer covered by undo'}. nothing was written.`,
+    null,
+    'call it again on its own so it can be checked (and approved, if it needs to be).',
+  )
 }
 
 const editItemSchema = {
@@ -90,12 +131,14 @@ export function editTool(): ToolSpec<EditInput> {
       additionalProperties: false,
     },
     eagerInput: true,
-    classify: (input, ctx) => classifyWrite(input.path, ctx),
+    classify: (input, ctx) => classifyAndRemember(input, ctx),
     summarize(input) {
       const n = input.edits?.length ?? 1
       return `edit ${shortInputPath(input.path)}${n > 1 ? ` (${n} changes)` : ''}`
     },
     async run(input, ctx) {
+      const moved = await stillLocal(input, ctx)
+      if (moved) return moved
       const key = `${ctx.agentId}\0${canonicalPath(ctx.root, input.path)}`
       const result = await runEdit(input, ctx, failures.get(key) ?? 0)
       if (result.isError) failures.set(key, (failures.get(key) ?? 0) + 1)
@@ -701,9 +744,9 @@ export function writeTool(): ToolSpec<WriteInput> {
       additionalProperties: false,
     },
     eagerInput: true,
-    classify: (input, ctx) => classifyWrite(input.path, ctx),
+    classify: (input, ctx) => classifyAndRemember(input, ctx),
     summarize: (input) => `write ${shortInputPath(input.path)}`,
-    run: (input, ctx) => runWrite(input, ctx),
+    run: async (input, ctx) => (await stillLocal(input, ctx)) ?? runWrite(input, ctx),
   }
 }
 

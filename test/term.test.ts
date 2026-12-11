@@ -55,7 +55,7 @@ describe('term tool (real tmux)', { skip: !has && 'tmux not installed' }, () => 
     const start = await tool.run({ action: 'start', command: `node ${fixture}`, cols: 40, rows: 8 }, ctx)
     assert.match(String(start.content), /^\[term t1 · node .* · 40x8 · running/)
     assert.match(String(start.content), /⟦> apples⟧/)
-    assert.ok(events.some((e) => e.type === 'notice' && /tmux -L tack-test-\d+ attach -t t1/.test(e.text)))
+    assert.ok(events.some((e) => e.type === 'notice' && /tmux -L tack-test-\d+-\d+ attach -t t1/.test(e.text)))
     const down = await tool.run({ action: 'send', id: 't1', keys: ['down'] }, ctx)
     assert.match(String(down.content), /⟦> bananas⟧/)
     assert.doesNotMatch(String(down.content), /⟦> apples⟧/)
