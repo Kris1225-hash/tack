@@ -687,7 +687,7 @@ describe('headless', () => {
 
 // ---------------------------------------------------------------- repl (line mode, no tty)
 
-function startRepl(rt: FakeRuntime, opts: { initialPrompt?: string; resumed?: boolean } = {}) {
+function startRepl(rt: FakeRuntime, opts: { initialPrompt?: string; resumed?: boolean; newSession?: Parameters<typeof runRepl>[2]['newSession'] } = {}) {
   const input = new PassThrough()
   const output = capture()
   const ui = new TerminalUI()
@@ -704,6 +704,52 @@ function startRepl(rt: FakeRuntime, opts: { initialPrompt?: string; resumed?: bo
 
 describe('repl', () => {
   const dataDir = () => mkdtempSync(join(tmpdir(), 'tack-ui-repl-'))
+
+  test('/new closes this session and starts a fresh one with the same settings; /clear is the same', async () => {
+    const rt = new FakeRuntime({ dataDir: dataDir(), scripts: [textTurn('one')] })
+    const made: Array<{ carry: unknown; rt: FakeRuntime }> = []
+    const r = startRepl(rt, {
+      resumed: true,
+      newSession: async (carry) => {
+        const next = new FakeRuntime({ dataDir: rt.config.dataDir, scripts: [textTurn('two')] })
+        Object.defineProperty(next, 'sessionId', { value: `20261211-1300-new${made.length}` })
+        next.ui = rt.ui
+        made.push({ carry, rt: next })
+        return next
+      },
+    })
+    r.type('first')
+    await until(() => rt.sent.length === 1 && !rt.busy)
+    r.type('/effort low')
+    r.type('/mode trusted')
+    r.type('/new')
+    await until(() => made.length === 1 && /session 20261211-1300-new0/.test(r.out()))
+    assert.equal(rt.closed, true, 'the old session was closed')
+    assert.deepEqual(made[0].carry, { model: 'claude-opus-5-5', effort: 'low', permissionMode: 'trusted', speed: 'standard' })
+    r.type('second')
+    await until(() => made[0].rt.sent.length === 1 && !made[0].rt.busy)
+    assert.deepEqual(rt.sent, [{ text: 'first' }], 'nothing more went to the old session')
+    assert.deepEqual(made[0].rt.sent, [{ text: 'second' }])
+    r.type('/clear')
+    await until(() => made.length === 2 && /session 20261211-1300-new1/.test(r.out()))
+    r.end()
+    await r.done
+    const out = r.out()
+    assert.match(out, /new session · the last one is still there: tack -r 20261211-1200-abc123/)
+    assert.match(out, /new session · the last one is still there: tack -r 20261211-1300-new0/)
+    // the banner after /new doesn't say "resumed"
+    assert.match(out, /\n(?!resumed ).*session 20261211-1300-new0\n/)
+  })
+
+  test('/new without a way to start one says so', async () => {
+    const rt = new FakeRuntime({ dataDir: dataDir(), scripts: [] })
+    const r = startRepl(rt)
+    r.type('/new')
+    await until(() => /\/new works in the interactive cli/.test(r.out()))
+    assert.equal(rt.closed, false, 'the session is left alone')
+    r.end()
+    await r.done
+  })
 
   test('banner, a message, slash commands, exit on eof', async () => {
     const rt = new FakeRuntime({ dataDir: dataDir(), scripts: [textTurn('hi there')] })

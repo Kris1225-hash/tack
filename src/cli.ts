@@ -210,9 +210,15 @@ async function main(): Promise<number> {
   const rt = await createRuntime({ cwd: process.cwd(), ui, overrides, resume, noMcp: values['no-mcp'], cleanupOnExit: true })
   runtime = rt
   try {
-    await runRepl(rt, ui, { initialPrompt: prompt || undefined, resumed: !!resume })
+    await runRepl(rt, ui, {
+      initialPrompt: prompt || undefined,
+      resumed: !!resume,
+      // /new: same flags, minus the resume, plus whatever was switched in-session
+      newSession: async (carry) => (runtime = await createRuntime({ cwd: process.cwd(), ui, overrides: { ...overrides, ...carry }, noMcp: values['no-mcp'], cleanupOnExit: true })),
+    })
   } finally {
-    await rt.close()
+    // the session /new switched to (if any), and the first one (close is idempotent)
+    await Promise.all([runtime?.close(), rt.close()])
   }
   return 0
 }

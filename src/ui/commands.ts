@@ -39,6 +39,7 @@ export const COMMANDS: SlashCommand[] = [
   { name: 'plan', help: "show the agent's current plan", whileBusy: true },
   { name: 'image', args: '<path…>', help: 'attach images to your next message (or ctrl+v an image from the clipboard)', whileBusy: true },
   { name: 'copy', args: '[n]', help: 'copy the last answer to the clipboard; /copy n copies its nth code block', whileBusy: true },
+  { name: 'new', aliases: ['clear'], help: 'start a fresh session here (same model, effort and mode); the old one stays resumable', whileBusy: false },
   { name: 'sessions', help: 'how to list and resume sessions', whileBusy: true },
   { name: 'exit', aliases: ['quit'], help: 'leave (ctrl-d works too)', whileBusy: true },
 ]

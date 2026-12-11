@@ -10,7 +10,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import readline from 'node:readline'
 import { Transform, type TransformCallback } from 'node:stream'
-import type { ApprovalDecision, ApprovalRequest, CheckpointInfo, Effort, PermissionMode, Question, RuntimeHandle, UIBridge } from '../types.ts'
+import type { ApprovalDecision, ApprovalRequest, CheckpointInfo, Effort, PermissionMode, Question, RuntimeHandle, TackConfig, UIBridge } from '../types.ts'
 import {
   EFFORT_LEVELS,
   MODE_HELP,
@@ -354,6 +354,8 @@ class InputFilter extends Transform {
 export interface ReplOptions {
   initialPrompt?: string
   resumed?: boolean
+  /** /new: close this session and start a fresh one in the same workspace with these settings */
+  newSession?: (carry: Partial<TackConfig>) => Promise<RuntimeHandle>
   /** injected for tests: line-mode streams (no tty) */
   io?: { input: NodeJS.ReadableStream; output: TermOut }
 }
@@ -376,7 +378,10 @@ type Parse<T> = (line: string) => { done: true; value: T } | { done: false; say?
 type InStream = NodeJS.ReadableStream & { isTTY?: boolean; setRawMode?: (mode: boolean) => unknown }
 
 class Repl implements QuestionHost {
-  readonly #rt: RuntimeHandle
+  #rt: RuntimeHandle
+  /** /new is swapping sessions: input waits */
+  #switching = false
+  #resumed: boolean
   readonly #ui: TerminalUI
   readonly #opts: ReplOptions
   readonly #tty: boolean
@@ -416,6 +421,7 @@ class Repl implements QuestionHost {
     this.#rt = rt
     this.#ui = ui
     this.#opts = opts
+    this.#resumed = !!opts.resumed
     const input = (opts.io?.input ?? process.stdin) as InStream
     const output = opts.io?.output ?? process.stdout
     this.#input = input
@@ -456,7 +462,7 @@ class Repl implements QuestionHost {
     const sep = t.dim(' · ')
     const lines = [
       t.paint('tack', { fg: 'accent', bold: true }) + sep + s.model + (s.speed === 'fast' ? ' ⚡' : '') + sep + `effort ${s.effort}` + sep + `mode ${s.permissionMode}`,
-      (this.#opts.resumed ? t.accent('resumed ') : '') + t.dim(`${homePath(this.#rt.root)} · session ${this.#rt.sessionId}`),
+      (this.#resumed ? t.accent('resumed ') : '') + t.dim(`${homePath(this.#rt.root)} · session ${this.#rt.sessionId}`),
       t.dim('/help for commands · ctrl-c interrupts'),
     ]
     this.#r.print(lines, 'info')
@@ -656,6 +662,11 @@ class Repl implements QuestionHost {
     // "//x" sends a literal "/x"
     const message = text.trimStart().startsWith('//') ? text.trimStart().slice(1) : text
     if (!message.trim()) return
+    if (this.#switching) {
+      this.#queue.push(message)
+      this.#r.note('queued · it goes to the new session as soon as it has started')
+      return
+    }
     if (this.#busy) {
       if (this.#rt.interject(message)) {
         this.#r.note(`${GLYPH.sent} sent to the agent (arrives at its next step)`)
@@ -1012,6 +1023,48 @@ class Repl implements QuestionHost {
       case 'exit':
         this.#exit()
         return
+      case 'new':
+        return this.#newSession()
+    }
+  }
+
+  /** a fresh session in the same workspace, same model / effort / mode / speed. the old one stays resumable */
+  async #newSession(): Promise<void> {
+    const make = this.#opts.newSession
+    if (!make) {
+      this.#r.note('/new works in the interactive cli (quit and run tack again here)')
+      return
+    }
+    const old = this.#rt
+    const s = old.stats()
+    const carry: Partial<TackConfig> = { model: s.model, effort: s.effort, permissionMode: s.permissionMode, speed: s.speed }
+    this.#switching = true
+    this.#refreshPrompt()
+    try {
+      this.#unsub()
+      await old.close().catch(() => {})
+      let next: RuntimeHandle
+      try {
+        next = await make(carry)
+      } catch (err) {
+        this.#r.print(this.#t.red(`${GLYPH.fail} couldn't start a new session: ${(err as Error).message}`), 'notice')
+        this.#exit()
+        return
+      }
+      this.#rt = next
+      this.#resumed = false
+      this.#images = []
+      this.#unsub = next.on((ev) => this.#r.handle(ev))
+      this.#r.gap()
+      this.#r.note(`new session · the last one is still there: tack -r ${old.sessionId}${s.turns ? '' : ' (it had no turns)'}`)
+      this.#banner()
+    } finally {
+      this.#switching = false
+    }
+    const queued = this.#queue.shift()
+    if (queued !== undefined) {
+      this.#r.print(this.#t.accent(GLYPH.prompt) + ' ' + truncate(queued.split('\n')[0], this.#screen.columns - 4), 'echo')
+      this.#startTurn(queued)
     }
   }
 
