@@ -148,6 +148,7 @@ tack -p --json "…"            # ndjson event stream
 tack -r                       # resume the latest session here (cache + thinking survive)
 tack sessions
 tack models [--refresh]       # what your key can use; ⚡ = fast mode
+tack update [--check]         # fast-forward this checkout from git (deps reinstalled if the lockfile changed)
 tack install-browser          # chrome for testing for the browser tool (~150 MB from google, rate-capped)
 ```
 

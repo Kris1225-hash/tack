@@ -42,6 +42,7 @@ usage
   tack -r [id]                  resume the latest session here (or the one matching id)
   tack sessions                 list this workspace's sessions
   tack models [--refresh]       models your credential can use, and which run in fast mode
+  tack update [--check]         pull the latest tack into this checkout (--check: only show what's new)
   tack install-browser          download chrome for testing for the browser tool (~150 MB, from google)
 
 options
@@ -107,6 +108,7 @@ async function main(): Promise<number> {
     allowPositionals: true,
     options: {
       print: { type: 'boolean', short: 'p' },
+      check: { type: 'boolean' },
       json: { type: 'boolean' },
       resume: { type: 'boolean', short: 'r' },
       model: { type: 'string', short: 'm' },
@@ -177,6 +179,13 @@ async function main(): Promise<number> {
       process.stdout.write(`  ${m.id.padEnd(w)}  ${ctx.padStart(4)} ctx  ${fast}${m.lifecycle === 'deprecated' ? '  (deprecated)' : ''}${m.id === config.model ? '  ← default' : ''}\n`)
     }
     return 0
+  }
+
+  if (positionals[0] === 'update' && positionals.length === 1) {
+    const { TACK_ROOT, formatUpdate, update } = await import('./update.ts')
+    const r = await update(TACK_ROOT, { check: !!values.check, log: (s) => process.stderr.write(s + '\n') })
+    process.stdout.write(formatUpdate(r) + '\n')
+    return r.status === 'refused' ? 1 : 0
   }
 
   if (positionals[0] === 'install-browser' && positionals.length === 1) {
