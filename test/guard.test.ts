@@ -504,7 +504,13 @@ describe('a root shell opened in a terminal', { skip: !TerminalManager.available
     const tool = termTool(tm)
     const ctx = { root, cwd: root, scratchDir: join(root, 'scratch') } as never
     assert.ok((await tool.classify({ action: 'start', command: 'sudo -s' }, ctx)).privileged)
-    await tm.start('bash --norc --noprofile', root, 80, 24)
+    const shell = await tm.start('bash --norc --noprofile', root, 80, 24)
+    // tmux can return before bash becomes the foreground process.
+    const deadline = Date.now() + 5000
+    while (await tm.foreground(shell.id) !== 'bash') {
+      assert.ok(Date.now() < deadline, 'bash did not become the foreground process')
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
     assert.ok(!(await tool.classify({ action: 'send', text: 'ls\n' }, ctx)).privileged, 'a plain shell line is fine')
     assert.ok((await tool.classify({ action: 'send', text: 'sudo -s\n' }, ctx)).privileged)
     assert.ok((await tool.classify({ action: 'send', text: 'ls\n' }, ctx)).privileged, 'now it may be a root shell')
