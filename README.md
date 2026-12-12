@@ -132,8 +132,12 @@ adding `code`, `browser` and `app` cost +54 tokens of prompt (the `<untrusted_co
 git clone https://github.com/Kris1225-hash/tack && cd tack
 npm install
 npm link            # puts `tack` on your PATH (node 24+; runs .ts directly, no build step)
-ant auth login      # or export ANTHROPIC_API_KEY
 ```
+
+authenticate with either:
+
+- **api key**: export `ANTHROPIC_API_KEY` in your shell.
+- **browser login**: [install `ant`](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart#installation) separately, then run `ant auth login`.
 
 optional: `tmux` (for `term`), `rg` / `fd` (faster search through bash).
 
