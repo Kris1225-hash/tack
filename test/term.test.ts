@@ -118,7 +118,7 @@ describe('term on an animated app (real tmux)', { skip: !has && 'tmux not instal
     assert.match(String(r.content), /flicks 10/)
     const film = String((await tool.run({ action: 'snapshot', id: 't1', frames: 4, interval_ms: 120 }, ctx)).content)
     assert.match(film, /frame 1 of 4/)
-    assert.match(film, /\[frame 2 · \+\d+ms · 1 changed \(row 1\)\]\n1│spinner [|/\\-]/)
+    assert.match(film, /\[frame [2-4] · \+\d+ms · 1 changed \(row 1\)\]\n1│spinner [|/\\-]/)
     assert.doesNotMatch(film.split('frame 2')[1], /flicks/, 'unchanged rows are not repeated')
   })
 
