@@ -229,6 +229,8 @@ npm run typecheck
 
 the agent-loop suite runs against a scripted fake of the streaming client and checks the invariants directly: every request's history is a byte-prefix of the next, every `tool_use` gets exactly one result even across ctrl-c, refusals never reach history, and a reminder is never left at the tail.
 
+## LaunchIndex
+[![Featured on LaunchIndex](https://launchindex.io/badge/tack.svg)](https://launchindex.io/tool/tack)
 ## license
 
 [AGPL-3.0-or-later](LICENSE). tack is meant to be a free agent harness: you can use, study, change and share it, and anyone who distributes a modified version, or runs one as a network service, has to publish their source under the same license.
